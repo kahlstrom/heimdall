@@ -123,13 +123,32 @@ function killProcessGroup(pid: number, signal: NodeJS.Signals, extraPids: readon
   }
 }
 
-function killChildTree(child: ChildProcess, extraPids: readonly number[], signal: NodeJS.Signals): void {
+const activeProcessGroups = new Set<number>();
+
+function trackProcessGroup(child: ChildProcess): void {
   const pid = child.pid;
-  if (pid !== undefined) {
-    killProcessGroup(pid, signal, extraPids);
+  if (pid === undefined) {
     return;
   }
-  child.kill(signal);
+  activeProcessGroups.add(pid);
+  const untrack = (): void => {
+    activeProcessGroups.delete(pid);
+  };
+  child.once('close', untrack);
+  child.once('error', untrack);
+}
+
+function terminateProcessGroup(pid: number): void {
+  const extra = pidsInTree(pid);
+  killProcessGroup(pid, 'SIGTERM', extra);
+  // Wait the grace period even if the leader already closed, so SIGKILL
+  // still reaches children that ignored SIGTERM (and Darwin group-kill
+  // after the leader is gone).
+  setTimeout(() => {
+    const later = pidsInTree(pid);
+    const all = [...new Set([...extra, ...later])];
+    killProcessGroup(pid, 'SIGKILL', all);
+  }, KILL_GRACE_MS);
 }
 
 /**
@@ -137,16 +156,39 @@ function killChildTree(child: ChildProcess, extraPids: readonly number[], signal
  * grandchildren that ignore SIGTERM cannot outlive the gate.
  */
 export function terminateChild(child: ChildProcess): void {
-  const extra = child.pid !== undefined ? pidsInTree(child.pid) : [];
-  killChildTree(child, extra, 'SIGTERM');
-  // Wait the grace period even if the leader already closed, so SIGKILL
-  // still reaches children that ignored SIGTERM (and Darwin group-kill
-  // after the leader is gone).
+  const pid = child.pid;
+  if (pid !== undefined) {
+    terminateProcessGroup(pid);
+    return;
+  }
+  child.kill('SIGTERM');
   setTimeout(() => {
-    const later = child.pid !== undefined ? pidsInTree(child.pid) : [];
-    const all = [...new Set([...extra, ...later])];
-    killChildTree(child, all, 'SIGKILL');
+    child.kill('SIGKILL');
   }, KILL_GRACE_MS);
+}
+
+type KillActiveProcessGroupsOptions = {
+  readonly immediate?: boolean;
+};
+
+/**
+ * Kill every live process group spawned by `runCommand`.
+ * Default mode sends SIGTERM to each group and its tree, then SIGKILL after
+ * `KILL_GRACE_MS`. Pass `{ immediate: true }` from synchronous `process`
+ * `exit` hooks to send SIGKILL synchronously without timers.
+ */
+export function killActiveProcessGroups(options: KillActiveProcessGroupsOptions = {}): void {
+  const pids = [...activeProcessGroups];
+  if (options.immediate === true) {
+    for (const pid of pids) {
+      const extra = pidsInTree(pid);
+      killProcessGroup(pid, 'SIGKILL', extra);
+    }
+    return;
+  }
+  for (const pid of pids) {
+    terminateProcessGroup(pid);
+  }
 }
 
 function emptyResult(overrides: Partial<CommandResult> = {}): CommandResult {
@@ -187,6 +229,8 @@ export const runCommand: RunCommandFn = (command, cwd, env, options) => {
       resolve(emptyResult({ spawnError: errorMessage(cause) }));
       return;
     }
+
+    trackProcessGroup(child);
 
     let settled = false;
     let timedOut = false;

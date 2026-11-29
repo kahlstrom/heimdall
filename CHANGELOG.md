@@ -33,6 +33,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Handle `SIGHUP` in `startGateCli` like `SIGTERM` (graceful abort, teardown,
+  and GATE ERROR exit 2 naming `SIGHUP`), track live spawned process groups in
+  `src/command.ts` (`killActiveProcessGroups`, with graceful SIGTERM→SIGKILL
+  and a synchronous SIGKILL mode for exit hooks), and register a synchronous
+  `process` `exit` hook in `runner.ts` (removed on normal completion after
+  awaiting teardown) so `heimdall-run-*` and its shared `merge-base` copy are
+  cleaned up and live child groups are killed on exit paths that skip
+  `finally`.
 - Materialize merge-base commits with a temporary index outside `.git`
   (`git read-tree --no-sparse-checkout` + `git checkout-index -a -f --prefix`)
   instead of `git archive | tar`, so `.gitattributes` `export-ignore` files

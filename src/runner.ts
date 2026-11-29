@@ -10,6 +10,7 @@ import {
   classifyCommandFailure,
   commandFailureStep,
   gateInterruptReason,
+  killActiveProcessGroups,
   runCommand as defaultRunCommand,
   type RunCommandFn,
 } from './command.js';
@@ -662,63 +663,86 @@ async function runGateWithHeap(
     onNotes: (notes) => warnings.push(...notes),
     ...(abortSignal !== undefined ? { abortSignal } : {}),
   });
-  // Sibling files next to the used config (knip.json, eslint config, …) are
-  // referenced as `$HEIMDALL_CONFIG_DIR/...`. Knip's merge-base run uses this same env.
-  // GATE_* names are still set so older configs keep working.
-  const configDir = path.dirname(configPath);
-  const env: NodeJS.ProcessEnv = {
-    ...processEnv,
-    ...(processEnv.NO_COLOR === undefined ? { NO_COLOR: '1' } : {}),
-    ...(nodeHeap.nodeOptions !== undefined ? { NODE_OPTIONS: nodeHeap.nodeOptions } : {}),
-    [TMP_ENV]: tmpDir,
-    [LEGACY_TMP_ENV]: tmpDir,
-    [CONFIG_DIR_ENV]: configDir,
-    [LEGACY_CONFIG_DIR_ENV]: configDir,
-  };
-  const steps: StepResult[] = [];
-  // Teardown still runs after SIGINT/SIGTERM so setup resources are not left up.
-  const finish = async (): Promise<GateOutcome> => {
-    const teardownError = await runShellList(
-      config.teardown,
-      'teardown',
-      repoRoot,
-      env,
-      runCommand,
-      undefined,
-      nodeHeap.state,
-    );
-    if (teardownError) {
-      steps.push(teardownError);
+  let tmpCleaned = false;
+  const cleanupTmp = (): void => {
+    if (tmpCleaned) {
+      return;
     }
-    const finalSteps = withSyntheticSteps(steps, syntheticFindings);
-    const moved = headChangeReason(startHead, repoRoot);
-    if (moved !== undefined) {
-      return withConfigPath(
-        gateError(
-          moved,
-          base.value.spec,
-          finalSteps,
-          base.value.mergeBaseSha,
-          warnings,
-          scope.value,
-          base.value.sha,
-          startHead.sha,
-        ),
+    tmpCleaned = true;
+    try {
+      mergeBase.dispose();
+    } catch {
+      // Best-effort; removing tmpDir below also removes the merge-base subdir.
+    }
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // Best-effort; never mask the gate outcome or throw in an exit hook.
+    }
+  };
+  const onProcessExit = (): void => {
+    killActiveProcessGroups({ immediate: true });
+    cleanupTmp();
+  };
+  process.on('exit', onProcessExit);
+
+  try {
+    // Sibling files next to the used config (knip.json, eslint config, …) are
+    // referenced as `$HEIMDALL_CONFIG_DIR/...`. Knip's merge-base run uses this same env.
+    // GATE_* names are still set so older configs keep working.
+    const configDir = path.dirname(configPath);
+    const env: NodeJS.ProcessEnv = {
+      ...processEnv,
+      ...(processEnv.NO_COLOR === undefined ? { NO_COLOR: '1' } : {}),
+      ...(nodeHeap.nodeOptions !== undefined ? { NODE_OPTIONS: nodeHeap.nodeOptions } : {}),
+      [TMP_ENV]: tmpDir,
+      [LEGACY_TMP_ENV]: tmpDir,
+      [CONFIG_DIR_ENV]: configDir,
+      [LEGACY_CONFIG_DIR_ENV]: configDir,
+    };
+    const steps: StepResult[] = [];
+    // Teardown still runs after SIGINT/SIGTERM/SIGHUP so setup resources are not left up.
+    const finish = async (): Promise<GateOutcome> => {
+      const teardownError = await runShellList(
+        config.teardown,
+        'teardown',
+        repoRoot,
+        env,
+        runCommand,
+        undefined,
+        nodeHeap.state,
+      );
+      if (teardownError) {
+        steps.push(teardownError);
+      }
+      const finalSteps = withSyntheticSteps(steps, syntheticFindings);
+      const moved = headChangeReason(startHead, repoRoot);
+      if (moved !== undefined) {
+        return withConfigPath(
+          gateError(
+            moved,
+            base.value.spec,
+            finalSteps,
+            base.value.mergeBaseSha,
+            warnings,
+            scope.value,
+            base.value.sha,
+            startHead.sha,
+          ),
+          configPath,
+          configCommit,
+        );
+      }
+      return outcomeFromSteps(
+        base.value,
+        finalSteps,
+        warnings,
+        scope.value,
         configPath,
         configCommit,
       );
-    }
-    return outcomeFromSteps(
-      base.value,
-      finalSteps,
-      warnings,
-      scope.value,
-      configPath,
-      configCommit,
-    );
-  };
+    };
 
-  try {
     const setupError = await runShellList(
       config.setup,
       'setup',
@@ -730,7 +754,7 @@ async function runGateWithHeap(
     );
     if (setupError) {
       steps.push(setupError);
-      return finish();
+      return await finish();
     }
 
     const ctx: StepContext = {
@@ -774,9 +798,9 @@ async function runGateWithHeap(
       });
     }
 
-    return finish();
+    return await finish();
   } finally {
-    mergeBase.dispose();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    process.off('exit', onProcessExit);
+    cleanupTmp();
   }
 }

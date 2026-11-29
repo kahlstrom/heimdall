@@ -172,6 +172,78 @@ describe('startGateCli', () => {
     await expectStopSignalKillsStepTree('SIGTERM');
   });
 
+  async function expectStopSignalAbortsWithTeardownAndCleanup(
+    signal: 'SIGINT' | 'SIGTERM' | 'SIGHUP',
+  ): Promise<void> {
+    await withTempRepo(async (repo) => {
+      const readyFile = path.join(repo, 'ready.json');
+      const readyTmp = path.join(repo, 'ready.json.tmp');
+      const teardownFile = path.join(repo, 'teardown.done');
+      writeRepoFile(
+        repo,
+        'heimdall.config.json',
+        JSON.stringify({
+          steps: {
+            tests: {
+              command: `${process.execPath} -e ${JSON.stringify(
+                `const fs = require('node:fs'); fs.writeFileSync(${JSON.stringify(readyTmp)}, JSON.stringify({ pid: process.pid, tmpDir: process.env.HEIMDALL_TMP })); fs.renameSync(${JSON.stringify(readyTmp)}, ${JSON.stringify(readyFile)}); setInterval(() => {}, 1000);`,
+              )}`,
+              timeoutMs: 2000,
+            },
+          },
+          teardown: [
+            `${process.execPath} -e ${JSON.stringify(
+              `require('node:fs').writeFileSync(${JSON.stringify(teardownFile)}, 'done');`,
+            )}`,
+          ],
+        }),
+      );
+      commitAll(repo, 'init');
+      const runtime = new FakeRuntime();
+      const done = startGateCli({
+        proc: runtime,
+        argv: [],
+        cwd: repo,
+      });
+      const readyRaw = await waitForFile(readyFile, 2000);
+      const ready: unknown = JSON.parse(readyRaw);
+      if (
+        typeof ready !== 'object' ||
+        ready === null ||
+        !('pid' in ready) ||
+        !('tmpDir' in ready) ||
+        typeof ready.pid !== 'number' ||
+        typeof ready.tmpDir !== 'string'
+      ) {
+        throw new Error(`unexpected ready payload: ${readyRaw}`);
+      }
+      expect(ready.tmpDir).toMatch(/heimdall-run-/);
+      expect(fs.existsSync(ready.tmpDir)).toBe(true);
+
+      runtime.emit(signal);
+      await done;
+
+      expect(runtime.exitCode).toBe(EXIT_GATE_ERROR);
+      expect(runtime.stderrText()).toContain(`GATE ERROR: heimdall interrupted (${signal})`);
+      expect(isProcessAlive(ready.pid)).toBe(false);
+      expect(fs.existsSync(teardownFile)).toBe(true);
+      expect(fs.existsSync(ready.tmpDir)).toBe(false);
+      expect(runtime.listenerCount(signal)).toBe(0);
+    });
+  }
+
+  it('CONTRACT: SIGHUP aborts the running step tree, runs teardown, leaves no tmp folder, and exits 2 naming SIGHUP', async () => {
+    await expectStopSignalAbortsWithTeardownAndCleanup('SIGHUP');
+  });
+
+  it('GUARD: SIGTERM aborts the running step tree, runs teardown, leaves no tmp folder, and exits 2 naming SIGTERM', async () => {
+    await expectStopSignalAbortsWithTeardownAndCleanup('SIGTERM');
+  });
+
+  it('GUARD: SIGINT aborts the running step tree, runs teardown, leaves no tmp folder, and exits 2 naming SIGINT', async () => {
+    await expectStopSignalAbortsWithTeardownAndCleanup('SIGINT');
+  });
+
   it('treats an unhandled rejection as GATE ERROR exit 2', async () => {
     const runtime = new FakeRuntime();
     await startGateCli({

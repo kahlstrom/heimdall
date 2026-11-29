@@ -1,11 +1,12 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   classifyCommandFailure,
   combinedOutput,
   commandFailureReason,
+  killActiveProcessGroups,
   runCommand,
 } from './command.js';
 import { isProcessAlive, nodeCommand, waitForFile } from '../test/helpers/process.js';
@@ -530,5 +531,142 @@ setInterval(() => {}, 1000);
       await pending;
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+async function waitUntil(predicate: () => boolean, timeoutMs = 1000): Promise<boolean> {
+  const started = Date.now();
+  while (!predicate()) {
+    if (Date.now() - started > timeoutMs) {
+      return false;
+    }
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 15);
+    });
+  }
+  return true;
+}
+
+describe('killActiveProcessGroups', () => {
+  type LiveTreeContext = {
+    readonly parentPid: number;
+    readonly childPid: number;
+    readonly pending: ReturnType<typeof runCommand>;
+    readonly clearSignals: () => void;
+    readonly signalsSent: () => ReadonlyArray<string | number | undefined>;
+  };
+
+  function atomicPidSnippet(envKey: string): string {
+    return [
+      "const fs = require('node:fs');",
+      `const target = process.env[${JSON.stringify(envKey)}];`,
+      "fs.writeFileSync(target + '.tmp', String(process.pid));",
+      "fs.renameSync(target + '.tmp', target);",
+      'setInterval(() => {}, 1000);',
+    ].join('\n');
+  }
+
+  async function withLiveTreeProcess(
+    options: { readonly parentIgnoresSigterm: boolean },
+    fn: (ctx: LiveTreeContext) => Promise<void>,
+  ): Promise<void> {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-registry-'));
+    const paths = {
+      rootPid: path.join(dir, 'root.pid'),
+      leafPid: path.join(dir, 'leaf.pid'),
+      leafScript: path.join(dir, 'leaf.js'),
+      rootScript: path.join(dir, 'root.js'),
+    };
+    fs.writeFileSync(paths.leafScript, `process.on('SIGTERM', () => {});\n${atomicPidSnippet('LEAF_PID')}\n`);
+    const trapTerm = options.parentIgnoresSigterm ? "process.on('SIGTERM', () => {});\n" : '';
+    fs.writeFileSync(
+      paths.rootScript,
+      `${trapTerm}require('node:child_process').spawn(process.execPath, ${JSON.stringify([paths.leafScript])}, { stdio: 'ignore', env: process.env });\n${atomicPidSnippet('ROOT_PID')}\n`,
+    );
+    const pending = runCommand(
+      `${process.execPath} ${JSON.stringify(paths.rootScript)}`,
+      dir,
+      { ...process.env, ROOT_PID: paths.rootPid, LEAF_PID: paths.leafPid },
+      { timeoutMs: 10_000 },
+    );
+    const killSpy = vi.spyOn(process, 'kill');
+    try {
+      const parentPid = Number(await waitForFile(paths.rootPid, 2000));
+      const childPid = Number(await waitForFile(paths.leafPid, 2000));
+      expect(isProcessAlive(parentPid)).toBe(true);
+      expect(isProcessAlive(childPid)).toBe(true);
+      await fn({
+        parentPid,
+        childPid,
+        pending,
+        clearSignals: () => {
+          killSpy.mockClear();
+        },
+        signalsSent: () => killSpy.mock.calls.map((call) => call[1]),
+      });
+    } finally {
+      killSpy.mockRestore();
+      killActiveProcessGroups({ immediate: true });
+      await pending;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it('CONTRACT: kills a live child process group (SIGTERM then SIGKILL for SIGTERM-ignoring grandchildren) and drops finished ones', async () => {
+    // 1. Finished command is removed from the registry on close.
+    const finished = await runCommand(nodeCommand("process.stdout.write('done')"), process.cwd(), process.env);
+    expect(finished.exitCode).toBe(0);
+
+    const idleKillSpy = vi.spyOn(process, 'kill');
+    try {
+      killActiveProcessGroups();
+      killActiveProcessGroups({ immediate: true });
+      expect(idleKillSpy).not.toHaveBeenCalled();
+    } finally {
+      idleKillSpy.mockRestore();
+    }
+
+    // 2. Live child process group (with a SIGTERM-ignoring grandchild) is killed without an abortSignal.
+    await withLiveTreeProcess(
+      { parentIgnoresSigterm: false },
+      async ({ parentPid, childPid, pending, clearSignals, signalsSent }) => {
+        clearSignals();
+        killActiveProcessGroups();
+        expect(signalsSent()).toContain('SIGTERM');
+
+        const result = await pending;
+        expect(result.timedOut).toBe(false);
+        const allDead = await waitUntil(() => !isProcessAlive(parentPid) && !isProcessAlive(childPid), 1500);
+        expect(allDead).toBe(true);
+        expect(signalsSent()).toContain('SIGKILL');
+
+        // 3. Once closed, the killed command is also dropped from the registry.
+        clearSignals();
+        killActiveProcessGroups({ immediate: true });
+        expect(signalsSent()).toEqual([]);
+      },
+    );
+  });
+
+  it('CONTRACT: immediate mode synchronously SIGKILLs live child process groups without waiting for grace', async () => {
+    await withLiveTreeProcess(
+      { parentIgnoresSigterm: true },
+      async ({ parentPid, childPid, pending, clearSignals, signalsSent }) => {
+        clearSignals();
+        killActiveProcessGroups({ immediate: true });
+        const syncSignals = signalsSent();
+        expect(syncSignals).toContain('SIGKILL');
+        expect(syncSignals).not.toContain('SIGTERM');
+
+        const result = await pending;
+        expect(result.timedOut).toBe(false);
+        const allDead = await waitUntil(() => !isProcessAlive(parentPid) && !isProcessAlive(childPid), 1000);
+        expect(allDead).toBe(true);
+
+        clearSignals();
+        killActiveProcessGroups({ immediate: true });
+        expect(signalsSent()).toEqual([]);
+      },
+    );
   });
 });

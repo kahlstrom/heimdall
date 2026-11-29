@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { CONFIG_DIR_ENV, DEPRECATED_CONFIG_WARNING, LEGACY_CONFIG_DIR_ENV, TMP_ENV, LEGACY_TMP_ENV } from './config.js';
+import { runCommand as realRunCommand } from './command.js';
 import { formatFinding, formatReport } from './report.js';
 import { runGate } from './runner.js';
 import {
@@ -1970,6 +1971,19 @@ describe('posixShellQuote', () => {
   });
 });
 
+function eslintLegacyPayload(cwd: string, message: string): string {
+  return JSON.stringify([
+    {
+      filePath: path.join(cwd, 'src/legacy.ts'),
+      messages: [{ line: 1, ruleId: 'no-unused-vars', message, severity: 2 }],
+    },
+  ]);
+}
+
+function isBaselineCwd(cwd: string, repo: string): boolean {
+  return fs.realpathSync(cwd) !== fs.realpathSync(repo);
+}
+
 describe('shared merge-base copy', () => {
   const ALL_BASELINE_STEPS_CONFIG = {
     steps: {
@@ -1980,14 +1994,7 @@ describe('shared merge-base copy', () => {
     },
   };
 
-  function eslintPayload(cwd: string, message: string): string {
-    return JSON.stringify([
-      {
-        filePath: path.join(cwd, 'src/legacy.ts'),
-        messages: [{ line: 1, ruleId: 'no-unused-vars', message, severity: 2 }],
-      },
-    ]);
-  }
+  const eslintPayload = eslintLegacyPayload;
 
   function knipPayload(name?: string): string {
     return JSON.stringify({
@@ -2003,10 +2010,6 @@ describe('shared merge-base copy', () => {
           to === undefined ? [] : [{ from: 'src/legacy.ts', to, rule: { name: 'no-cycles', severity: 'error' } }],
       },
     });
-  }
-
-  function isBaselineCwd(cwd: string, repo: string): boolean {
-    return fs.realpathSync(cwd) !== fs.realpathSync(repo);
   }
 
   it('CONTRACT: materializes the merge-base at most once across eslint, knip, knip-production, and architecture and runs every baseline command in that one copy', async () => {
@@ -2352,6 +2355,193 @@ describe('shared merge-base copy', () => {
         readdirSpy.mockRestore();
         symlinkSpy.mockRestore();
       }
+    });
+  });
+});
+
+describe('run tmpDir and exit-hook cleanup', () => {
+  const ESLINT_AND_KNIP_CONFIG = {
+    steps: {
+      eslint: { command: 'eslint -f json' },
+      knip: { command: 'knip --reporter json' },
+    },
+  };
+
+  it('GUARD: removes heimdall-run-* tmpDir and its merge-base copy on normal, GATE ERROR, and abort exits', async () => {
+    const runPath = async (mode: 'normal' | 'error' | 'abort'): Promise<void> => {
+      await seededRepo(async (repo) => {
+        const abort = new AbortController();
+        let tmpDir: string | undefined;
+        let baseDir: string | undefined;
+        const outcome = await runGate({
+          cwd: repo,
+          ...(mode === 'abort' ? { abortSignal: abort.signal } : {}),
+          runCommand: async (command, cwd, env) => {
+            tmpDir = env[TMP_ENV];
+            if (command === 'eslint -f json') {
+              if (isBaselineCwd(cwd, repo)) {
+                baseDir = cwd;
+                if (mode === 'abort') {
+                  abort.abort('SIGTERM');
+                }
+              }
+              return result({ exitCode: 1, stdout: eslintLegacyPayload(cwd, 'pre-existing') });
+            }
+            if (mode === 'error') {
+              return result({ exitCode: 127, stderr: 'command not found' });
+            }
+            return result({ exitCode: 0, stdout: JSON.stringify({ files: [], issues: [] }) });
+          },
+        });
+        expect(outcome.kind).toBe(mode === 'normal' ? 'green' : 'error');
+        expect(tmpDir).toMatch(/heimdall-run-/);
+        expect(baseDir).toBeDefined();
+        if (tmpDir !== undefined && baseDir !== undefined) {
+          expect(baseDir.startsWith(tmpDir)).toBe(true);
+          expect(fs.existsSync(baseDir)).toBe(false);
+          expect(fs.existsSync(tmpDir)).toBe(false);
+        }
+      }, ESLINT_AND_KNIP_CONFIG);
+    };
+
+    await runPath('normal');
+    await runPath('error');
+    await runPath('abort');
+  });
+
+  it('CONTRACT: installs a synchronous process exit hook during a run and removes it on normal and GATE ERROR completion', async () => {
+    for (const mode of ['normal', 'error'] as const) {
+      await seededRepo(async (repo) => {
+        const before = process.listeners('exit');
+        let countDuringRun: number | undefined;
+        const outcome = await runGate({
+          cwd: repo,
+          runCommand: async () => {
+            countDuringRun = process.listeners('exit').length;
+            if (mode === 'error') {
+              return result({ exitCode: 127, stderr: 'command not found' });
+            }
+            return result({ exitCode: 0, stdout: 'ok\n' });
+          },
+        });
+        expect(outcome.kind).toBe(mode === 'normal' ? 'green' : 'error');
+        expect(countDuringRun).toBe(before.length + 1);
+        expect(process.listeners('exit')).toEqual(before);
+      });
+    }
+  });
+
+  it('CONTRACT: synchronous process exit hook removes heimdall-run-* tmpDir, its merge-base copy, and kills live child groups when finally is skipped', async () => {
+    await seededRepo(async (repo) => {
+      const before = process.listeners('exit');
+      const pidFile = path.join(repo, 'live.pid');
+      const pidTmp = `${pidFile}.tmp`;
+      let tmpDir: string | undefined;
+      let baseDir: string | undefined;
+      let tmpExistedBeforeHook = false;
+      let baseExistedBeforeHook = false;
+      let tmpExistedRightAfterHook = true;
+      let baseExistedRightAfterHook = true;
+      let livePid: number | undefined;
+      let liveAliveAfterHook = true;
+      let addedHookCount = 0;
+
+      const outcome = await runGate({
+        cwd: repo,
+        runCommand: async (command, cwd, env, options) => {
+          tmpDir = env[TMP_ENV];
+          if (command === 'eslint -f json') {
+            if (isBaselineCwd(cwd, repo)) {
+              baseDir = cwd;
+            }
+            return result({ exitCode: 1, stdout: eslintLegacyPayload(cwd, 'pre-existing') });
+          }
+          const childCmd = nodeCommand(
+            `process.on('SIGTERM', () => {}); const fs = require('node:fs'); fs.writeFileSync(${JSON.stringify(pidTmp)}, String(process.pid)); fs.renameSync(${JSON.stringify(pidTmp)}, ${JSON.stringify(pidFile)}); setInterval(() => {}, 1000);`,
+          );
+          const pending = realRunCommand(childCmd, cwd, env, { ...options, timeoutMs: 10_000 });
+          try {
+            livePid = Number(await waitForFile(pidFile, 2000));
+            expect(isProcessAlive(livePid)).toBe(true);
+            const added = process.listeners('exit').filter((listener) => !before.includes(listener));
+            addedHookCount = added.length;
+            tmpExistedBeforeHook = tmpDir !== undefined && fs.existsSync(tmpDir);
+            baseExistedBeforeHook = baseDir !== undefined && fs.existsSync(baseDir);
+
+            // Simulate Node firing synchronous `exit` listeners on a path that skips `finally`.
+            const hook = added[0];
+            if (hook !== undefined) {
+              hook(2);
+            }
+
+            tmpExistedRightAfterHook = tmpDir !== undefined && fs.existsSync(tmpDir);
+            baseExistedRightAfterHook = baseDir !== undefined && fs.existsSync(baseDir);
+            await Promise.race([
+              pending,
+              new Promise<void>((resolve) => {
+                setTimeout(resolve, 1000);
+              }),
+            ]);
+            liveAliveAfterHook = isProcessAlive(livePid);
+          } finally {
+            if (livePid !== undefined && isProcessAlive(livePid)) {
+              try {
+                process.kill(livePid, 'SIGKILL');
+              } catch {
+                // already exited
+              }
+            }
+            await pending;
+          }
+          return result({ exitCode: 0, stdout: JSON.stringify({ files: [], issues: [] }) });
+        },
+      });
+
+      expect(outcome.kind).toBe('green');
+      expect(addedHookCount).toBe(1);
+      expect(tmpExistedBeforeHook).toBe(true);
+      expect(baseExistedBeforeHook).toBe(true);
+      expect(tmpExistedRightAfterHook).toBe(false);
+      expect(baseExistedRightAfterHook).toBe(false);
+      expect(livePid).toBeDefined();
+      expect(liveAliveAfterHook).toBe(false);
+      expect(process.listeners('exit')).toEqual(before);
+    }, ESLINT_AND_KNIP_CONFIG);
+  });
+
+  it('CONTRACT: keeps heimdall-run-* tmpDir and exit hook active until teardown finishes, then removes both', async () => {
+    await seededRepo(async (repo) => {
+      const before = process.listeners('exit');
+      let tmpDir: string | undefined;
+      let tmpExistedDuringTeardown = false;
+      let hookCountDuringTeardown = 0;
+
+      const outcome = await runGate({
+        cwd: repo,
+        runCommand: async (command, cwd, env) => {
+          if (command === 'echo down') {
+            await new Promise<void>((resolve) => {
+              setTimeout(resolve, 15);
+            });
+            tmpDir = env[TMP_ENV];
+            tmpExistedDuringTeardown = tmpDir !== undefined && fs.existsSync(tmpDir);
+            hookCountDuringTeardown = process.listeners('exit').length;
+          }
+          return result({ exitCode: 0, stdout: `${cwd}\n` });
+        },
+      });
+
+      expect(outcome.kind).toBe('green');
+      expect(tmpExistedDuringTeardown).toBe(true);
+      expect(hookCountDuringTeardown).toBe(before.length + 1);
+      expect(tmpDir).toMatch(/heimdall-run-/);
+      if (tmpDir !== undefined) {
+        expect(fs.existsSync(tmpDir)).toBe(false);
+      }
+      expect(process.listeners('exit')).toEqual(before);
+    }, {
+      steps: { tests: { command: 'npm test' } },
+      teardown: ['echo down'],
     });
   });
 });

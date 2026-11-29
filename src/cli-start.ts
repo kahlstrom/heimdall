@@ -109,26 +109,28 @@ function onStreamError(stream: NodeJS.WritableStream, handler: (cause: unknown) 
   }
 }
 
+const STOP_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
+
+function installStopHandlers(proc: CliRuntime, abort: AbortController): () => void {
+  const entries = STOP_SIGNALS.map((signal) => {
+    const listener = (): void => {
+      abort.abort(signal);
+    };
+    proc.on(signal, listener);
+    return [signal, listener] as const;
+  });
+  return () => {
+    for (const [signal, listener] of entries) {
+      proc.off?.(signal, listener);
+    }
+  };
+}
+
 /**
  * Turn process-level crashes into GATE ERROR (exit 2) and flush before exit.
  * Without these handlers Node prints the exception and exits 1, which agents
  * treat as red app code.
  */
-function installStopHandlers(proc: CliRuntime, abort: AbortController): () => void {
-  const onSigint = (): void => {
-    abort.abort('SIGINT');
-  };
-  const onSigterm = (): void => {
-    abort.abort('SIGTERM');
-  };
-  proc.on('SIGINT', onSigint);
-  proc.on('SIGTERM', onSigterm);
-  return () => {
-    proc.off?.('SIGINT', onSigint);
-    proc.off?.('SIGTERM', onSigterm);
-  };
-}
-
 function installCrashGuards(proc: CliRuntime): void {
   const fail = (kind: string, cause: unknown): void => {
     writeGateError(proc.stderr, `${kind}: ${errorMessage(cause)}`);
