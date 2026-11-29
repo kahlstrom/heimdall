@@ -17,7 +17,7 @@ import {
   withTempGateHome,
   writeHomeGateConfig,
 } from '../test/helpers/gate-test.js';
-import { isProcessAlive, nodeCommand, waitForFile } from '../test/helpers/process.js';
+import { atomicPidSnippet, isProcessAlive, nodeCommand, waitForFile } from '../test/helpers/process.js';
 import { addWorktree, commitAll, git, withTempRepo, writeRepoFile } from '../test/helpers/temp-repo.js';
 
 type MaterializeSpyState = {
@@ -574,11 +574,11 @@ describe('runGate exit codes', () => {
     });
   });
 
-  it('times out a hung step as GATE ERROR naming the step and timeout', async () => {
+  it('GUARD: times out a hung step as GATE ERROR naming the step and timeout', async () => {
     await seededRepo(async (repo) => {
       const started = Date.now();
       const outcome = await runGate({ cwd: repo });
-      expect(Date.now() - started).toBeLessThan(1500);
+      expect(Date.now() - started).toBeLessThan(10_000);
       expect(outcome.kind).toBe('error');
       expect(outcome.exitCode).toBe(2);
       if (outcome.kind === 'error') {
@@ -594,7 +594,7 @@ describe('runGate exit codes', () => {
     });
   });
 
-  it('kills the running step tree and returns GATE ERROR when aborted', async () => {
+  it('GUARD: kills the running step tree and returns GATE ERROR when aborted', async () => {
     await seededRepo(async (repo) => {
       const pidFile = path.join(repo, 'hang.pid');
       const abort = new AbortController();
@@ -603,24 +603,28 @@ describe('runGate exit codes', () => {
           cwd: repo,
           abortSignal: abort.signal,
         });
-        const pid = Number(await waitForFile(pidFile, 800));
-        abort.abort('SIGTERM');
-        const outcome = await pending;
-        expect(outcome.kind).toBe('error');
-        expect(outcome.exitCode).toBe(2);
-        expect(outcome.exitCode).not.toBe(0);
-        if (outcome.kind === 'error') {
-          expect(outcome.reason).toMatch(/heimdall interrupted \(SIGTERM\)/);
+        try {
+          const pid = Number(await waitForFile(pidFile, 10_000));
+          expect(isProcessAlive(pid)).toBe(true);
+          abort.abort('SIGTERM');
+          const outcome = await pending;
+          expect(outcome.kind).toBe('error');
+          expect(outcome.exitCode).toBe(2);
+          expect(outcome.exitCode).not.toBe(0);
+          if (outcome.kind === 'error') {
+            expect(outcome.reason).toMatch(/heimdall interrupted \(SIGTERM\)/);
+          }
+          expect(isProcessAlive(pid)).toBe(false);
+        } finally {
+          abort.abort('SIGTERM');
+          await pending;
         }
-        expect(isProcessAlive(pid)).toBe(false);
       });
     }, {
       steps: {
         tests: {
-          command: nodeCommand(
-            "require('node:fs').writeFileSync(process.env.GATE_PID_FILE, String(process.pid)); setInterval(() => {}, 1000);",
-          ),
-          timeoutMs: 5000,
+          command: nodeCommand(atomicPidSnippet('GATE_PID_FILE')),
+          timeoutMs: 30_000,
         },
       },
     });

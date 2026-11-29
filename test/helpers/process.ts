@@ -38,3 +38,13 @@ export async function waitForFile(file: string, timeoutMs = 1000): Promise<strin
 export function nodeCommand(source: string): string {
   return `${process.execPath} -e ${JSON.stringify(source)}`;
 }
+
+export function atomicPidSnippet(envKey: string): string {
+  return [
+    "const fs = require('node:fs');",
+    `const target = process.env[${JSON.stringify(envKey)}];`,
+    "fs.writeFileSync(target + '.tmp', String(process.pid));",
+    "fs.renameSync(target + '.tmp', target);",
+    'setInterval(() => {}, 1000);',
+  ].join(' ');
+}

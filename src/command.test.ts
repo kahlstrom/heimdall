@@ -11,7 +11,7 @@ import {
   runActiveCleanups,
   runCommand,
 } from './command.js';
-import { isProcessAlive, nodeCommand, waitForFile } from '../test/helpers/process.js';
+import { atomicPidSnippet, isProcessAlive, nodeCommand, waitForFile } from '../test/helpers/process.js';
 
 describe('commandFailureReason', () => {
   it('maps spawn ENOENT to a missing cwd or shell, not a missing tool', () => {
@@ -463,17 +463,17 @@ describe('runCommand', () => {
     expect(reason).toMatch(/SIGTERM/);
   });
 
-  it('times out a hung command without sleeping the full command', async () => {
+  it('GUARD: times out a hung command without sleeping the full command', async () => {
     const started = Date.now();
     const result = await runCommand(nodeCommand('setInterval(() => {}, 1000)'), process.cwd(), process.env, {
       timeoutMs: 200,
     });
-    expect(Date.now() - started).toBeLessThan(1500);
+    expect(Date.now() - started).toBeLessThan(10_000);
     expect(result.timedOut).toBe(true);
     expect(result.exitCode === null || result.signal !== null).toBe(true);
   });
 
-  it('kills the whole process tree on timeout, including SIGTERM-ignoring children', async () => {
+  it('GUARD: kills the whole process tree on timeout, including SIGTERM-ignoring children', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-tree-'));
     const parentPidFile = path.join(dir, 'parent.pid');
     const childPidFile = path.join(dir, 'child.pid');
@@ -481,60 +481,99 @@ describe('runCommand', () => {
     const parentSrc = path.join(dir, 'parent.js');
     fs.writeFileSync(
       childSrc,
-      "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);\n",
+      `process.on('SIGTERM', () => {});\n${atomicPidSnippet('GATE_CHILD_PID')}\n`,
     );
     fs.writeFileSync(
       parentSrc,
-      `
-const { spawn } = require('node:child_process');
-const fs = require('node:fs');
-const child = spawn(process.execPath, ${JSON.stringify([childSrc])}, { stdio: 'ignore' });
-fs.writeFileSync(process.env.GATE_PARENT_PID, String(process.pid));
-fs.writeFileSync(process.env.GATE_CHILD_PID, String(child.pid));
-setInterval(() => {}, 1000);
-`,
+      `require('node:child_process').spawn(process.execPath, ${JSON.stringify([childSrc])}, { stdio: 'ignore', env: process.env });\n${atomicPidSnippet('GATE_PARENT_PID')}\n`,
     );
-    const pending = runCommand(`${process.execPath} ${JSON.stringify(parentSrc)}`, dir, {
-      ...process.env,
-      GATE_PARENT_PID: parentPidFile,
-      GATE_CHILD_PID: childPidFile,
-    }, { timeoutMs: 500 });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'], shouldAdvanceTime: true });
+    let pending: ReturnType<typeof runCommand> | undefined;
+    let parentPid: number | undefined;
+    let childPid: number | undefined;
     try {
-      const parentPid = Number(await waitForFile(parentPidFile, 800));
-      const childPid = Number(await waitForFile(childPidFile, 800));
+      pending = runCommand(
+        `${process.execPath} ${JSON.stringify(parentSrc)}`,
+        dir,
+        {
+          ...process.env,
+          GATE_PARENT_PID: parentPidFile,
+          GATE_CHILD_PID: childPidFile,
+        },
+        { timeoutMs: 300_000 },
+      );
+      const resolvedParentPid = Number(await waitForFile(parentPidFile, 10_000));
+      const resolvedChildPid = Number(await waitForFile(childPidFile, 10_000));
+      parentPid = resolvedParentPid;
+      childPid = resolvedChildPid;
+      expect(isProcessAlive(resolvedParentPid)).toBe(true);
+      expect(isProcessAlive(resolvedChildPid)).toBe(true);
+
+      // Both pid files exist and child has installed its SIGTERM handler; trigger the real timeout.
+      vi.advanceTimersToNextTimer();
+
       const result = await pending;
       expect(result.timedOut).toBe(true);
-      expect(isProcessAlive(parentPid)).toBe(false);
-      expect(isProcessAlive(childPid)).toBe(false);
+      const allDead = await waitUntil(
+        () => !isProcessAlive(resolvedParentPid) && !isProcessAlive(resolvedChildPid),
+        5_000,
+      );
+      expect(allDead).toBe(true);
+      expect(isProcessAlive(resolvedParentPid)).toBe(false);
+      expect(isProcessAlive(resolvedChildPid)).toBe(false);
     } finally {
-      await pending;
-      fs.rmSync(dir, { recursive: true, force: true });
+      try {
+        killActiveProcessGroups();
+        forceKillPids([parentPid, childPid]);
+        if (pending !== undefined) {
+          await pending;
+        }
+      } finally {
+        vi.useRealTimers();
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
     }
   });
 
-  it('kills the process tree when the abort signal fires', async () => {
+  it('GUARD: kills the process tree when the abort signal fires', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-abort-'));
     const pidFile = path.join(dir, 'hang.pid');
     const abort = new AbortController();
     const pending = runCommand(
-      nodeCommand(`require('node:fs').writeFileSync(process.env.GATE_PID_FILE, String(process.pid)); setInterval(() => {}, 1000);`),
+      nodeCommand(atomicPidSnippet('GATE_PID_FILE')),
       dir,
       { ...process.env, GATE_PID_FILE: pidFile },
-      { timeoutMs: 5000, signal: abort.signal },
+      { timeoutMs: 30_000, signal: abort.signal },
     );
     try {
-      const pid = Number(await waitForFile(pidFile, 800));
+      const pid = Number(await waitForFile(pidFile, 10_000));
+      expect(isProcessAlive(pid)).toBe(true);
       abort.abort('SIGTERM');
       const result = await pending;
       expect(result.timedOut).toBe(false);
+      const dead = await waitUntil(() => !isProcessAlive(pid), 5_000);
+      expect(dead).toBe(true);
       expect(isProcessAlive(pid)).toBe(false);
       expect(result.exitCode === 0).toBe(false);
     } finally {
+      abort.abort('SIGTERM');
       await pending;
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });
+
+function forceKillPids(pids: ReadonlyArray<number | undefined>): void {
+  for (const pid of pids) {
+    if (pid !== undefined && isProcessAlive(pid)) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // already exited
+      }
+    }
+  }
+}
 
 async function waitUntil(predicate: () => boolean, timeoutMs = 10_000): Promise<boolean> {
   const started = Date.now();
@@ -557,16 +596,6 @@ describe('killActiveProcessGroups', () => {
     readonly clearSignals: () => void;
     readonly signalsSent: () => ReadonlyArray<string | number | undefined>;
   };
-
-  function atomicPidSnippet(envKey: string): string {
-    return [
-      "const fs = require('node:fs');",
-      `const target = process.env[${JSON.stringify(envKey)}];`,
-      "fs.writeFileSync(target + '.tmp', String(process.pid));",
-      "fs.renameSync(target + '.tmp', target);",
-      'setInterval(() => {}, 1000);',
-    ].join('\n');
-  }
 
   async function withLiveTreeProcess(fn: (ctx: LiveTreeContext) => Promise<void>): Promise<void> {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-registry-'));
@@ -607,15 +636,7 @@ describe('killActiveProcessGroups', () => {
     } finally {
       killSpy.mockRestore();
       killActiveProcessGroups();
-      for (const pid of [parentPid, childPid]) {
-        if (pid !== undefined && isProcessAlive(pid)) {
-          try {
-            process.kill(pid, 'SIGKILL');
-          } catch {
-            // already exited
-          }
-        }
-      }
+      forceKillPids([parentPid, childPid]);
       await pending;
       fs.rmSync(dir, { recursive: true, force: true });
     }

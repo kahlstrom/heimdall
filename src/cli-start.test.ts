@@ -278,17 +278,15 @@ describe('startGateCli', () => {
 
   async function expectStopSignalKillsStepTree(signal: 'SIGINT' | 'SIGTERM'): Promise<void> {
     await withTempRepo(async (repo) => {
-      const pidFile = path.join(repo, 'hang.pid');
+      const readyFile = path.join(repo, 'hang.ready');
       writeRepoFile(
         repo,
         'heimdall.config.json',
         JSON.stringify({
           steps: {
             tests: {
-              command: `${process.execPath} -e ${JSON.stringify(
-                `require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000);`,
-              )}`,
-              timeoutMs: 5000,
+              command: atomicReadyCommand(readyFile),
+              timeoutMs: 30_000,
             },
           },
         }),
@@ -300,20 +298,31 @@ describe('startGateCli', () => {
         argv: [],
         cwd: repo,
       });
-      const pid = Number(await waitForFile(pidFile, 1000));
-      runtime.emit(signal);
-      await done;
-      expect(runtime.exitCode).not.toBe(0);
-      expect(runtime.exitCode).toBe(EXIT_GATE_ERROR);
-      expect(isProcessAlive(pid)).toBe(false);
+      let emitted = false;
+      try {
+        const { pid } = parseReadyPayload(await waitForFile(readyFile, 10_000));
+        expect(isProcessAlive(pid)).toBe(true);
+        emitted = true;
+        runtime.emit(signal);
+        await done;
+        expect(runtime.exitCode).not.toBe(0);
+        expect(runtime.exitCode).toBe(EXIT_GATE_ERROR);
+        await waitFor(() => !isProcessAlive(pid), 10_000);
+        expect(isProcessAlive(pid)).toBe(false);
+      } finally {
+        if (!emitted) {
+          runtime.emit(signal);
+        }
+        await done;
+      }
     });
   }
 
-  it('SIGINT kills the running step tree and exits non-zero', async () => {
+  it('GUARD: SIGINT kills the running step tree and exits non-zero', async () => {
     await expectStopSignalKillsStepTree('SIGINT');
   });
 
-  it('SIGTERM kills the running step tree and exits non-zero', async () => {
+  it('GUARD: SIGTERM kills the running step tree and exits non-zero', async () => {
     await expectStopSignalKillsStepTree('SIGTERM');
   });
 
