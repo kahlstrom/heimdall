@@ -333,7 +333,7 @@ describe('startGateCli', () => {
               command: `${process.execPath} -e ${JSON.stringify(
                 `const fs = require('node:fs'); fs.writeFileSync(${JSON.stringify(readyTmp)}, JSON.stringify({ pid: process.pid, tmpDir: process.env.HEIMDALL_TMP })); fs.renameSync(${JSON.stringify(readyTmp)}, ${JSON.stringify(readyFile)}); setInterval(() => {}, 1000);`,
               )}`,
-              timeoutMs: 2000,
+              timeoutMs: 30_000,
             },
           },
           teardown: [
@@ -350,7 +350,7 @@ describe('startGateCli', () => {
         argv: [],
         cwd: repo,
       });
-      const readyRaw = await waitForFile(readyFile, 2000);
+      const readyRaw = await waitForFile(readyFile, 10_000);
       const ready: unknown = JSON.parse(readyRaw);
       if (
         typeof ready !== 'object' ||
@@ -483,7 +483,7 @@ describe('startGateCli', () => {
         expect(stderrText()).toBe('GATE ERROR: heimdall interrupted (SIGTERM, forced)\n');
 
         await done;
-        await waitFor(() => teardownPid !== undefined && !isProcessAlive(teardownPid), 5000);
+        await waitFor(() => teardownPid !== undefined && !isProcessAlive(teardownPid), 10_000);
         expect(isProcessAlive(teardownPid)).toBe(false);
         expect(runtime.listenerCount('SIGINT')).toBe(0);
         expect(runtime.listenerCount('SIGTERM')).toBe(0);

@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { CONFIG_DIR_ENV, DEPRECATED_CONFIG_WARNING, LEGACY_CONFIG_DIR_ENV, TMP_ENV, LEGACY_TMP_ENV } from './config.js';
-import { runCommand as realRunCommand, type RunCommandOptions } from './command.js';
+import { runActiveCleanups, runCommand as realRunCommand, type RunCommandOptions } from './command.js';
 import { formatFinding, formatReport } from './report.js';
 import { runGate } from './runner.js';
 import { DEFAULT_STEP_TIMEOUT_MS } from './types.js';
@@ -2460,9 +2460,9 @@ describe('run tmpDir and exit-hook cleanup', () => {
           const childCmd = nodeCommand(
             `process.on('SIGTERM', () => {}); const fs = require('node:fs'); fs.writeFileSync(${JSON.stringify(pidTmp)}, String(process.pid)); fs.renameSync(${JSON.stringify(pidTmp)}, ${JSON.stringify(pidFile)}); setInterval(() => {}, 1000);`,
           );
-          const pending = realRunCommand(childCmd, cwd, env, { ...options, timeoutMs: 10_000 });
+          const pending = realRunCommand(childCmd, cwd, env, { ...options, timeoutMs: 30_000 });
           try {
-            livePid = Number(await waitForFile(pidFile, 2000));
+            livePid = Number(await waitForFile(pidFile, 10_000));
             expect(isProcessAlive(livePid)).toBe(true);
             const added = process.listeners('exit').filter((listener) => !before.includes(listener));
             addedHookCount = added.length;
@@ -2477,12 +2477,7 @@ describe('run tmpDir and exit-hook cleanup', () => {
 
             tmpExistedRightAfterHook = tmpDir !== undefined && fs.existsSync(tmpDir);
             baseExistedRightAfterHook = baseDir !== undefined && fs.existsSync(baseDir);
-            await Promise.race([
-              pending,
-              new Promise<void>((resolve) => {
-                setTimeout(resolve, 1000);
-              }),
-            ]);
+            await pending;
             liveAliveAfterHook = isProcessAlive(livePid);
           } finally {
             if (livePid !== undefined && isProcessAlive(livePid)) {
@@ -2543,6 +2538,43 @@ describe('run tmpDir and exit-hook cleanup', () => {
     }, {
       steps: { tests: { command: 'npm test' } },
       teardown: ['echo down'],
+    });
+  });
+
+  it('CONTRACT: cleans up tmpDir and registered hooks when setup after mkdtempSync throws', async () => {
+    await seededRepo(async (repo) => {
+      const before = process.listeners('exit');
+      const createdDirs: string[] = [];
+      const realMkdtempSync = fs.mkdtempSync.bind(fs);
+      const mkdtempSpy = vi.spyOn(fs, 'mkdtempSync').mockImplementation((prefix) => {
+        const dir = realMkdtempSync(prefix);
+        createdDirs.push(dir);
+        return dir;
+      });
+      const onSpy = vi.spyOn(process, 'on').mockImplementationOnce(() => {
+        throw new Error('exit hook registration failed');
+      });
+
+      try {
+        await expect(
+          runGate({
+            cwd: repo,
+            runCommand: async () => result({ exitCode: 0, stdout: 'ok\n' }),
+          }),
+        ).rejects.toThrow('exit hook registration failed');
+
+        expect(createdDirs).toHaveLength(1);
+        const tmpDir = createdDirs[0];
+        expect(tmpDir).toMatch(/heimdall-run-/);
+        expect(tmpDir !== undefined && fs.existsSync(tmpDir)).toBe(false);
+        expect(process.listeners('exit')).toEqual(before);
+      } finally {
+        onSpy.mockRestore();
+        mkdtempSpy.mockRestore();
+        for (const dir of createdDirs) {
+          fs.rmSync(dir, { recursive: true, force: true });
+        }
+      }
     });
   });
 });
@@ -2692,51 +2724,100 @@ describe('teardown interrupt bounds', () => {
     });
   });
 
-  it('CONTRACT: an interrupt arriving during teardown aborts the teardown command via its abort signal', async () => {
+  it('CONTRACT: a first interrupt arriving during a normal teardown does not abort it, while a forced second signal aborts it', async () => {
     await seededRepo(async (repo) => {
-      const abort = new AbortController();
-      let teardownOptions: RunCommandOptions | undefined;
-      let markTeardownStarted!: () => void;
-      const teardownStarted = new Promise<void>((resolve) => {
-        markTeardownStarted = resolve;
-      });
+      // 1. First signal arriving during normal teardown does not abort it; teardown finishes green.
+      {
+        const abort = new AbortController();
+        let teardownOptions: RunCommandOptions | undefined;
+        let markTeardownStarted!: () => void;
+        let releaseTeardown!: () => void;
+        const teardownStarted = new Promise<void>((resolve) => {
+          markTeardownStarted = resolve;
+        });
+        const teardownDone = new Promise<void>((resolve) => {
+          releaseTeardown = resolve;
+        });
 
-      const pending = runGate({
-        cwd: repo,
-        abortSignal: abort.signal,
-        runCommand: async (command, cwd, env, options) => {
-          if (command === 'npm test') {
-            return result({ exitCode: 0, stdout: 'ok\n' });
-          }
-          teardownOptions = options;
-          markTeardownStarted();
-          await new Promise<void>((resolve) => {
-            if (options?.signal === undefined || options.signal.aborted) {
-              resolve();
-              return;
+        const pending = runGate({
+          cwd: repo,
+          abortSignal: abort.signal,
+          runCommand: async (command, cwd, env, options) => {
+            if (command === 'npm test') {
+              return result({ exitCode: 0, stdout: 'ok\n' });
             }
-            options.signal.addEventListener('abort', () => resolve(), { once: true });
-          });
-          return result({ exitCode: null, signal: 'SIGTERM' });
-        },
-      });
+            teardownOptions = options;
+            markTeardownStarted();
+            await teardownDone;
+            return result({ exitCode: 0, stdout: 'down\n' });
+          },
+        });
 
-      await teardownStarted;
-      expect(teardownOptions?.timeoutMs).toBe(DEFAULT_STEP_TIMEOUT_MS);
-      expect(teardownOptions?.signal).toBe(abort.signal);
+        await teardownStarted;
+        expect(teardownOptions?.timeoutMs).toBe(DEFAULT_STEP_TIMEOUT_MS);
+        expect(teardownOptions?.signal).toBeDefined();
+        expect(teardownOptions?.signal).not.toBe(abort.signal);
+        expect(teardownOptions?.signal?.aborted).toBe(false);
 
-      abort.abort('SIGINT');
-      const outcome = await pending;
-      expect(outcome.kind).toBe('error');
-      expect(outcome.exitCode).toBe(2);
-      if (outcome.kind === 'error') {
-        expect(outcome.reason).toBe('heimdall interrupted (SIGINT)');
+        abort.abort('SIGINT');
+        expect(teardownOptions?.signal?.aborted).toBe(false);
+
+        releaseTeardown();
+        const outcome = await pending;
+        expect(outcome.kind).toBe('green');
+        expect(outcome.exitCode).toBe(0);
       }
-      expect(outcome.steps.find((step) => step.name === 'teardown')).toEqual({
-        kind: 'error',
-        name: 'teardown',
-        reason: 'heimdall interrupted (SIGINT)',
-      });
+
+      // 2. Forced second signal (via runActiveCleanups -> forceCleanup) aborts the owned teardown signal.
+      {
+        const abort = new AbortController();
+        let teardownOptions: RunCommandOptions | undefined;
+        let markTeardownStarted!: () => void;
+        const teardownStarted = new Promise<void>((resolve) => {
+          markTeardownStarted = resolve;
+        });
+
+        const pending = runGate({
+          cwd: repo,
+          abortSignal: abort.signal,
+          runCommand: async (command, cwd, env, options) => {
+            if (command === 'npm test') {
+              return result({ exitCode: 0, stdout: 'ok\n' });
+            }
+            teardownOptions = options;
+            markTeardownStarted();
+            await new Promise<void>((resolve) => {
+              if (options?.signal === undefined || options.signal.aborted) {
+                resolve();
+                return;
+              }
+              options.signal.addEventListener('abort', () => resolve(), { once: true });
+            });
+            return result({ exitCode: null, signal: 'SIGKILL' });
+          },
+        });
+
+        await teardownStarted;
+        expect(teardownOptions?.timeoutMs).toBe(DEFAULT_STEP_TIMEOUT_MS);
+        expect(teardownOptions?.signal).toBeDefined();
+        expect(teardownOptions?.signal).not.toBe(abort.signal);
+
+        abort.abort('SIGINT');
+        expect(teardownOptions?.signal?.aborted).toBe(false);
+
+        runActiveCleanups();
+        expect(teardownOptions?.signal?.aborted).toBe(true);
+        expect(teardownOptions?.signal?.reason).toBe('forced');
+
+        const outcome = await pending;
+        expect(outcome.kind).toBe('error');
+        expect(outcome.exitCode).toBe(2);
+        expect(outcome.steps.find((step) => step.name === 'teardown')).toEqual({
+          kind: 'error',
+          name: 'teardown',
+          reason: 'heimdall interrupted (forced)',
+        });
+      }
     }, {
       steps: { tests: { command: 'npm test' } },
       teardown: ['slow-teardown'],

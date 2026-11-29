@@ -35,22 +35,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Force-exit on a second `SIGINT`, `SIGTERM`, or `SIGHUP` while shutting down
   in `startGateCli` (synchronously SIGKILLing every live child process group
-  via `killActiveProcessGroups({ immediate: true })`, removing the active run
-  tmp folder via `registerActiveCleanup` / `runActiveCleanups`, writing a
-  one-line `GATE ERROR: heimdall interrupted (<signal>, forced)` message, and
-  exiting 2 while keeping the first signal graceful), and bound post-interrupt
+  via `killActiveProcessGroups()`, removing the active run tmp folder via
+  `registerActiveCleanup` / `runActiveCleanups`, writing a one-line
+  `GATE ERROR: heimdall interrupted (<signal>, forced)` message, and exiting 2
+  while keeping the first signal graceful), and bound post-interrupt
   `teardown` commands in `runner.ts` with a 15000 ms timeout
-  (`INTERRUPT_TEARDOWN_TIMEOUT_MS`) and an abort signal (while keeping the
-  300000 ms default timeout for non-interrupted `setup`/`teardown` and
-  aborting a running `teardown` if an interrupt arrives during it).
+  (`INTERRUPT_TEARDOWN_TIMEOUT_MS`) while keeping the 300000 ms default
+  timeout for non-interrupted `setup`/`teardown`, running `teardown` on its own
+  `AbortController` so a first signal arriving during teardown does not abort
+  it, and aborting it on a forced second signal via `forceCleanup`.
 - Handle `SIGHUP` in `startGateCli` like `SIGTERM` (graceful abort, teardown,
   and GATE ERROR exit 2 naming `SIGHUP`), track live spawned process groups in
-  `src/command.ts` (`killActiveProcessGroups`, with graceful SIGTERM→SIGKILL
-  and a synchronous SIGKILL mode for exit hooks), and register a synchronous
-  `process` `exit` hook in `runner.ts` (removed on normal completion after
-  awaiting teardown) so `heimdall-run-*` and its shared `merge-base` copy are
-  cleaned up and live child groups are killed on exit paths that skip
-  `finally`.
+  `src/command.ts` (`registerProcessGroup` + synchronous SIGKILL
+  `killActiveProcessGroups()` covering both `runCommand` and `materializeCommit`
+  git children), and register a synchronous `process` `exit` hook in `runner.ts`
+  (removed on normal completion after awaiting teardown) so `heimdall-run-*`
+  and its shared `merge-base` copy are cleaned up and live child groups are
+  killed on exit paths that skip `finally`.
 - Materialize merge-base commits with a temporary index outside `.git`
   (`git read-tree --no-sparse-checkout` + `git checkout-index -a -f --prefix`)
   instead of `git archive | tar`, so `.gitattributes` `export-ignore` files

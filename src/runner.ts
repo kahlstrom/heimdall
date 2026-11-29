@@ -661,13 +661,7 @@ async function runGateWithHeap(
   const configCommit = locked.value.commitSha;
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'heimdall-run-'));
-  const mergeBase = createMergeBaseSession({
-    cwd: repoRoot,
-    mergeBaseSha: scope.value.mergeBaseSha,
-    tmpDir,
-    onNotes: (notes) => warnings.push(...notes),
-    ...(abortSignal !== undefined ? { abortSignal } : {}),
-  });
+  let mergeBase: StepContext['mergeBase'] | undefined;
   let tmpCleaned = false;
   const cleanupTmp = (): void => {
     if (tmpCleaned) {
@@ -675,7 +669,7 @@ async function runGateWithHeap(
     }
     tmpCleaned = true;
     try {
-      mergeBase.dispose();
+      mergeBase?.dispose();
     } catch {
       // Best-effort; removing tmpDir below also removes the merge-base subdir.
     }
@@ -690,14 +684,26 @@ async function runGateWithHeap(
     activeTeardownAbort?.abort('forced');
     cleanupTmp();
   };
-  const unregisterCleanup = registerActiveCleanup(forceCleanup);
   const onProcessExit = (): void => {
-    killActiveProcessGroups({ immediate: true });
+    killActiveProcessGroups();
     cleanupTmp();
   };
-  process.on('exit', onProcessExit);
+  let unregisterCleanup: (() => void) | undefined;
+  let exitHookInstalled = false;
 
   try {
+    const mergeBaseSession = createMergeBaseSession({
+      cwd: repoRoot,
+      mergeBaseSha: scope.value.mergeBaseSha,
+      tmpDir,
+      onNotes: (notes) => warnings.push(...notes),
+      ...(abortSignal !== undefined ? { abortSignal } : {}),
+    });
+    mergeBase = mergeBaseSession;
+    unregisterCleanup = registerActiveCleanup(forceCleanup);
+    process.on('exit', onProcessExit);
+    exitHookInstalled = true;
+
     // Sibling files next to the used config (knip.json, eslint config, …) are
     // referenced as `$HEIMDALL_CONFIG_DIR/...`. Knip's merge-base run uses this same env.
     // GATE_* names are still set so older configs keep working.
@@ -712,12 +718,13 @@ async function runGateWithHeap(
       [LEGACY_CONFIG_DIR_ENV]: configDir,
     };
     const steps: StepResult[] = [];
-    // Teardown still runs after SIGINT/SIGTERM/SIGHUP so setup resources are not left up,
-    // but with a bounded timeout and abort signal so a hung teardown cannot stall shutdown.
+    // Teardown still runs after SIGINT/SIGTERM/SIGHUP so setup resources are not left up.
+    // It always runs on its own AbortController so a first signal arriving during teardown
+    // does not abort it; a second signal force-kills via `forceCleanup`. When the run was
+    // already interrupted before teardown starts, timeout is bounded to INTERRUPT_TEARDOWN_TIMEOUT_MS.
     const finish = async (): Promise<GateOutcome> => {
       const interrupted = abortSignal?.aborted === true;
-      const teardownAbort = interrupted ? new AbortController() : undefined;
-      const teardownSignal = teardownAbort !== undefined ? teardownAbort.signal : abortSignal;
+      const teardownAbort = new AbortController();
       const teardownTimeoutMs = interrupted ? INTERRUPT_TEARDOWN_TIMEOUT_MS : DEFAULT_STEP_TIMEOUT_MS;
       activeTeardownAbort = teardownAbort;
       let teardownError: StepResult | undefined;
@@ -728,7 +735,7 @@ async function runGateWithHeap(
           repoRoot,
           env,
           runCommand,
-          teardownSignal,
+          teardownAbort.signal,
           nodeHeap.state,
           teardownTimeoutMs,
         );
@@ -787,7 +794,7 @@ async function runGateWithHeap(
       scope: scope.value,
       runCommand,
       env,
-      mergeBase,
+      mergeBase: mergeBaseSession,
       nodeHeap: nodeHeap.state,
       ...(abortSignal !== undefined ? { abortSignal } : {}),
     };
@@ -823,8 +830,10 @@ async function runGateWithHeap(
 
     return await finish();
   } finally {
-    process.off('exit', onProcessExit);
-    unregisterCleanup();
+    if (exitHookInstalled) {
+      process.off('exit', onProcessExit);
+    }
+    unregisterCleanup?.();
     cleanupTmp();
   }
 }

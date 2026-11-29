@@ -123,7 +123,7 @@ function killProcessGroup(pid: number, signal: NodeJS.Signals, extraPids: readon
   }
 }
 
-const activeProcessGroups = new Map<number, () => void>();
+const activeProcessGroups = new Map<number, (() => void) | undefined>();
 const activeCleanups = new Set<() => void>();
 
 /**
@@ -153,7 +153,12 @@ export function runActiveCleanups(): void {
   }
 }
 
-function trackProcessGroup(child: ChildProcess, onForceKill: () => void): void {
+/**
+ * Register a detached child's process group so `killActiveProcessGroups` can
+ * synchronously SIGKILL it and its tree on forced exit. Untracked automatically
+ * when the child closes or errors.
+ */
+export function registerProcessGroup(child: ChildProcess, onForceKill?: () => void): void {
   const pid = child.pid;
   if (pid === undefined) {
     return;
@@ -195,28 +200,17 @@ export function terminateChild(child: ChildProcess): void {
   }, KILL_GRACE_MS);
 }
 
-type KillActiveProcessGroupsOptions = {
-  readonly immediate?: boolean;
-};
-
 /**
- * Kill every live process group spawned by `runCommand`.
- * Default mode sends SIGTERM to each group and its tree, then SIGKILL after
- * `KILL_GRACE_MS`. Pass `{ immediate: true }` from synchronous `process`
- * `exit` hooks to send SIGKILL synchronously without timers.
+ * Synchronously SIGKILL every live registered process group and its tree.
+ * Used on forced second-signal exits and synchronous `process` `exit` hooks
+ * where timers cannot run.
  */
-export function killActiveProcessGroups(options: KillActiveProcessGroupsOptions = {}): void {
+export function killActiveProcessGroups(): void {
   const entries = [...activeProcessGroups.entries()];
-  if (options.immediate === true) {
-    for (const [pid, onForceKill] of entries) {
-      onForceKill();
-      const extra = pidsInTree(pid);
-      killProcessGroup(pid, 'SIGKILL', extra);
-    }
-    return;
-  }
-  for (const [pid] of entries) {
-    terminateProcessGroup(pid);
+  for (const [pid, onForceKill] of entries) {
+    onForceKill?.();
+    const extra = pidsInTree(pid);
+    killProcessGroup(pid, 'SIGKILL', extra);
   }
 }
 
@@ -329,7 +323,7 @@ export const runCommand: RunCommandFn = (command, cwd, env, options) => {
       terminate('abort');
     }
 
-    trackProcessGroup(child, () => {
+    registerProcessGroup(child, () => {
       forceKilled = true;
       if (timeoutTimer !== undefined) {
         clearTimeout(timeoutTimer);

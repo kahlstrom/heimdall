@@ -7,7 +7,7 @@ import { spawn, spawnSync, type ChildProcess, type SpawnSyncReturns } from 'node
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { terminateChild } from './command.js';
+import { registerProcessGroup, terminateChild } from './command.js';
 import { DEFAULT_STEP_TIMEOUT_MS, err, errorMessage, ok, type Result } from './types.js';
 
 const MAX_GIT_BUFFER_MIB = 32;
@@ -414,9 +414,10 @@ function createBoundedGitRunner(
 ): BoundedGitRunner {
   let activeChild: ChildProcess | undefined;
   let timedOut = false;
+  let forceKilled = false;
 
   const stopActive = (): void => {
-    if (activeChild === undefined) {
+    if (activeChild === undefined || forceKilled) {
       return;
     }
     activeChild.stdin?.destroy();
@@ -430,8 +431,13 @@ function createBoundedGitRunner(
     stopActive();
   }, timeoutMs);
 
+  const detachListeners = (): void => {
+    clearTimeout(timeoutTimer);
+    abortSignal?.removeEventListener('abort', stopActive);
+  };
+
   const interruptedOrTimedOut = (): string | undefined => {
-    if (abortSignal?.aborted) {
+    if (abortSignal?.aborted || forceKilled) {
       return `materializing ${sha} interrupted`;
     }
     if (timedOut) {
@@ -462,6 +468,10 @@ function createBoundedGitRunner(
       return err(spawnStartError('git', args, cause instanceof Error ? cause : new Error(String(cause))));
     }
 
+    registerProcessGroup(child, () => {
+      forceKilled = true;
+      detachListeners();
+    });
     activeChild = child;
     const readStdout = options.captureStdout ? collectPipe(child.stdout) : () => '';
     const readStderr = collectPipe(child.stderr);
@@ -500,10 +510,7 @@ function createBoundedGitRunner(
 
   return {
     run,
-    dispose: () => {
-      clearTimeout(timeoutTimer);
-      abortSignal?.removeEventListener('abort', stopActive);
-    },
+    dispose: detachListeners,
   };
 }
 

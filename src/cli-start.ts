@@ -127,7 +127,7 @@ function installStopHandlers(proc: CliRuntime, abort: AbortController, state: St
         return;
       }
       state.forced = true;
-      killActiveProcessGroups({ immediate: true });
+      killActiveProcessGroups();
       runActiveCleanups();
       writeGateError(proc.stderr, `heimdall interrupted (${signal}, forced)`);
       proc.exitCode = EXIT_GATE_ERROR;

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import { killActiveProcessGroups } from './command.js';
 import * as gitModule from './git.js';
 import {
   currentBranchName,
@@ -860,6 +861,44 @@ describe('materializeCommit', () => {
         },
         expectedError: `materializing ${sha} timed out after 1000ms`,
       });
+    });
+  });
+
+  it('CONTRACT: killActiveProcessGroups synchronously SIGKILLs an in-flight materializeCommit git child and its tree', async () => {
+    await withSlowGitRun(async ({ repo, sha, dest, pidFile }) => {
+      const pids: number[] = [];
+      const killSpy = vi.spyOn(process, 'kill');
+      const pending = materializeCommit(repo, sha, dest, { timeoutMs: 30_000 });
+      try {
+        const spawned = await waitForCondition(() => readPidFile(pidFile).length >= 2, SPAWN_WAIT_MS, setTimeout);
+        expect(spawned).toBe(true);
+        pids.push(...readPidFile(pidFile));
+        expect(pids.every((pid) => isProcessAlive(pid))).toBe(true);
+
+        killSpy.mockClear();
+        killActiveProcessGroups();
+        const syncSignals = killSpy.mock.calls.map((call) => call[1]);
+        expect(syncSignals).toContain('SIGKILL');
+        expect(syncSignals).not.toContain('SIGTERM');
+
+        const settled = await pending;
+        expect(settled).toEqual({ ok: false, error: `materializing ${sha} interrupted` });
+
+        const allDead = await waitForCondition(
+          () => pids.every((pid) => !isProcessAlive(pid)),
+          SETTLE_WAIT_MS,
+          setTimeout,
+        );
+        expect(allDead).toBe(true);
+
+        killSpy.mockClear();
+        killActiveProcessGroups();
+        expect(killSpy.mock.calls).toEqual([]);
+      } finally {
+        killSpy.mockRestore();
+        killSurvivingPids(pids);
+        await pending;
+      }
     });
   });
 
