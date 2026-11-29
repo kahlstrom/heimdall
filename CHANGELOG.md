@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Set `pnpm_config_verify_deps_before_run=false` in the environment of
+  merge-base baseline commands whenever Heimdall shares `node_modules` into
+  the temporary merge-base copy (preserving any existing value and leaving
+  live-checkout runs and checkouts without a linked `node_modules` unchanged),
+  so pnpm 11/12 does not fail or write through symlinks into the live
+  `node_modules`.
+
 ## [0.4.0] - 2026-11-28
 
 ### Added

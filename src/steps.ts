@@ -517,7 +517,8 @@ export async function findingsAtMergeBase<T>(
     if (!linked.ok) {
       return { kind: 'error', name: stepName, reason: linked.error };
     }
-    const baseRan = await ctx.runCommand(command, dest, ctx.env, runCommandOptions(ctx, timeoutMs));
+    const baseEnv = baselineEnv(ctx.env, linked.value);
+    const baseRan = await ctx.runCommand(command, dest, baseEnv, runCommandOptions(ctx, timeoutMs));
     const failure = classifyCommandFailure(stepName, command, baseRan, timeoutMs, classifyOptions(ctx));
     if (failure) {
       return commandFailureStep(stepName, failure, `${stepName} baseline`);
@@ -533,6 +534,19 @@ export async function findingsAtMergeBase<T>(
   } finally {
     fs.rmSync(dest, { recursive: true, force: true });
   }
+}
+
+const PNPM_VERIFY_DEPS_ENV = 'pnpm_config_verify_deps_before_run';
+
+/**
+ * Keep pnpm 11/12 from running its pre-command dependency check/install inside
+ * a baseline copy whose node_modules entries symlink into the live install.
+ */
+function baselineEnv(env: NodeJS.ProcessEnv, linkedNodeModules: boolean): NodeJS.ProcessEnv {
+  if (!linkedNodeModules || env[PNPM_VERIFY_DEPS_ENV] !== undefined) {
+    return env;
+  }
+  return { ...env, [PNPM_VERIFY_DEPS_ENV]: 'false' };
 }
 
 function isDirectoryLike(entry: fs.Dirent, full: string): boolean {
@@ -628,9 +642,10 @@ function workspaceSourceRel(fromRoot: string, entryPath: string): string | undef
  * entries stay symlinks into the live install (not copied). Workspace
  * packages whose real target is inside the live checkout are retargeted at
  * the matching path in `dest`, so tools in the copy see merge-base source.
- * Live node_modules is never written.
+ * Live node_modules is never written. Returns true when at least one
+ * node_modules directory was linked into `dest`.
  */
-function shareNodeModules(fromRepo: string, dest: string): Result<void> {
+function shareNodeModules(fromRepo: string, dest: string): Result<boolean> {
   const fromRoot = realpathOrResolve(fromRepo);
   const destRoot = realpathOrResolve(dest);
 
@@ -677,6 +692,7 @@ function shareNodeModules(fromRepo: string, dest: string): Result<void> {
     return ok(undefined);
   };
 
+  let linked = false;
   for (const src of checkoutNodeModulesDirs(fromRoot)) {
     const rel = pathInside(fromRoot, src);
     if (rel === undefined) {
@@ -693,8 +709,9 @@ function shareNodeModules(fromRepo: string, dest: string): Result<void> {
     if (!populated.ok) {
       return populated;
     }
+    linked = true;
   }
-  return ok(undefined);
+  return ok(linked);
 }
 
 export const jscpdStep: GateStep = jsonToolStep('jscpd', parseJscpdOutput, 'jscpd-report.json');

@@ -1815,6 +1815,46 @@ describe('knipStep', () => {
     });
   });
 
+  it('sets pnpm_config_verify_deps_before_run=false only on the knip baseline run when node_modules is shared', async () => {
+    await withKnipRepo(async ({ repo, tmpDir, scope }) => {
+      writeRepoFile(repo, '.gitignore', 'node_modules\n');
+      fs.mkdirSync(path.join(repo, 'node_modules', 'root-dep'), { recursive: true });
+      writeRepoFile(repo, 'node_modules/root-dep/id.txt', 'live-dep\n');
+      const current = knipReport({
+        files: [],
+        issues: [{ file: 'src/lib.ts', exports: [{ name: 'helper', line: 1 }] }],
+      });
+      const base = knipReport({ files: [], issues: [] });
+      const stepEnv: NodeJS.ProcessEnv = { PATH: process.env.PATH, CUSTOM_VAR: 'keep' };
+      let liveEnv: NodeJS.ProcessEnv | undefined;
+      let baseEnv: NodeJS.ProcessEnv | undefined;
+      const step = await knipStep.run(
+        ctx({
+          cwd: repo,
+          tmpDir,
+          scope,
+          env: stepEnv,
+          config: cfg({ steps: { knip: { command: 'npx knip --reporter json' } } }),
+          runCommand: async (...args: Parameters<StepContext['runCommand']>) => {
+            const cwd = args[1];
+            const env = args[2];
+            if (cwd.includes('knip-base')) {
+              baseEnv = env;
+              return result({ exitCode: 1, stdout: base });
+            }
+            liveEnv = env;
+            return result({ exitCode: 1, stdout: current });
+          },
+        }),
+      );
+      expect(step.kind).toBe('fail');
+      expect(liveEnv?.pnpm_config_verify_deps_before_run).toBeUndefined();
+      expect(baseEnv?.pnpm_config_verify_deps_before_run).toBe('false');
+      expect(baseEnv?.CUSTOM_VAR).toBe('keep');
+      expect(stepEnv.pnpm_config_verify_deps_before_run).toBeUndefined();
+    });
+  });
+
   it('is a GATE ERROR when the knip baseline command is missing (exit 127)', async () => {
     await withKnipRepo(async ({ repo, tmpDir, scope }) => {
       const current = knipReport({
@@ -2714,6 +2754,100 @@ describe('findingsAtMergeBase', () => {
       } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
       }
+    });
+  });
+
+  async function captureBaselineEnv(
+    repo: string,
+    mergeBaseSha: string,
+    stepEnv: NodeJS.ProcessEnv,
+  ): Promise<NodeJS.ProcessEnv | undefined> {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-base-findings-'));
+    try {
+      let capturedEnv: NodeJS.ProcessEnv | undefined;
+      const parsed = await findingsAtMergeBase(
+        ctx({
+          cwd: repo,
+          tmpDir,
+          scope: { ...emptyScope, mergeBaseSha },
+          env: stepEnv,
+          config: cfg({ steps: { jscpd: { command: 'fake-jscpd' } } }),
+          runCommand: async (command, cwd, env) => {
+            expect(command).toBe('fake-jscpd');
+            expect(cwd).toBe(path.join(tmpDir, 'jscpd-base'));
+            capturedEnv = env;
+            return result({ exitCode: 0, stdout: '' });
+          },
+        }),
+        'jscpd',
+        'fake-jscpd',
+        parseFakeTsv,
+        relativizeFindingPaths,
+      );
+      expect(parsed).toEqual([]);
+      return capturedEnv;
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+
+  it('sets pnpm_config_verify_deps_before_run=false in baseline env when node_modules is linked', async () => {
+    for (const nmRel of ['node_modules', path.join('packages', 'app', 'node_modules')]) {
+      await withTempRepo(async (repo) => {
+        writeRepoFile(repo, '.gitignore', 'node_modules\n');
+        writeRepoFile(repo, 'packages/app/index.js', 'export const app = 1;\n');
+        commitAll(repo, 'base');
+        const mergeBaseSha = git(repo, ['rev-parse', 'HEAD']).trim();
+        fs.mkdirSync(path.join(repo, nmRel, 'dep'), { recursive: true });
+        writeRepoFile(repo, path.join(nmRel, 'dep', 'id.txt'), 'live\n');
+
+        const stepEnv: NodeJS.ProcessEnv = { EXISTING_FLAG: 'keep' };
+        const capturedEnv = await captureBaselineEnv(repo, mergeBaseSha, stepEnv);
+        expect(capturedEnv?.pnpm_config_verify_deps_before_run).toBe('false');
+        expect(capturedEnv?.EXISTING_FLAG).toBe('keep');
+        expect(stepEnv.pnpm_config_verify_deps_before_run).toBeUndefined();
+      });
+    }
+  });
+
+  it('preserves an existing pnpm_config_verify_deps_before_run value from ctx.env', async () => {
+    for (const existing of ['install', '']) {
+      await withTempRepo(async (repo) => {
+        writeRepoFile(repo, '.gitignore', 'node_modules\n');
+        writeRepoFile(repo, 'src/a.ts', 'export const a = 1;\n');
+        commitAll(repo, 'base');
+        const mergeBaseSha = git(repo, ['rev-parse', 'HEAD']).trim();
+        fs.mkdirSync(path.join(repo, 'node_modules', 'dep'), { recursive: true });
+
+        const stepEnv: NodeJS.ProcessEnv = {
+          EXISTING_FLAG: 'keep',
+          pnpm_config_verify_deps_before_run: existing,
+        };
+        const capturedEnv = await captureBaselineEnv(repo, mergeBaseSha, stepEnv);
+        expect(capturedEnv?.pnpm_config_verify_deps_before_run).toBe(existing);
+        expect(capturedEnv?.EXISTING_FLAG).toBe('keep');
+      });
+    }
+  });
+
+  it('leaves baseline env unchanged when no node_modules is linked', async () => {
+    await withTempRepo(async (repo) => {
+      writeRepoFile(repo, '.gitignore', 'node_modules\n');
+      writeRepoFile(repo, 'src/a.ts', 'export const a = 1;\n');
+      commitAll(repo, 'base');
+      const mergeBaseSha = git(repo, ['rev-parse', 'HEAD']).trim();
+      git(repo, ['checkout', '-q', '-b', 'feat']);
+      writeRepoFile(repo, 'packages/branch-only/index.js', 'export const x = 1;\n');
+      commitAll(repo, 'feat');
+
+      const withoutNm = await captureBaselineEnv(repo, mergeBaseSha, { EXISTING_FLAG: 'keep' });
+      expect(withoutNm).toEqual({ EXISTING_FLAG: 'keep' });
+      expect('pnpm_config_verify_deps_before_run' in (withoutNm ?? {})).toBe(false);
+
+      fs.mkdirSync(path.join(repo, 'packages', 'branch-only', 'node_modules', 'dep'), { recursive: true });
+      const withUnlinkedBranchNm = await captureBaselineEnv(repo, mergeBaseSha, { EXISTING_FLAG: 'keep' });
+      expect(withUnlinkedBranchNm).toEqual({ EXISTING_FLAG: 'keep' });
+      expect('pnpm_config_verify_deps_before_run' in (withUnlinkedBranchNm ?? {})).toBe(false);
     });
   });
 });
