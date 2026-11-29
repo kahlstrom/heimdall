@@ -546,16 +546,16 @@ the failing command and its index. A step that times out, is killed by a
 signal, or exits with a null code is never a pass: it is a GATE ERROR and
 the signal is named.
 On timeout Heimdall SIGTERMs the step's process group, then SIGKILLs after a
-short grace so child processes cannot linger. SIGINT or SIGTERM on Heimdall
-itself kills the running step tree, runs teardown, and exits non-zero.
+short grace so child processes cannot linger. SIGINT, SIGTERM, or SIGHUP on
+Heimdall itself kills the running step tree, runs teardown, and exits non-zero;
+a second signal force-exits with exit 2 (see `setup` / `teardown` above).
 
-Knip's JSON reporter is parsed from stdout. The step materializes the merge-base
-in `$HEIMDALL_TMP/knip-base` (or `$HEIMDALL_TMP/knip-production-base` for
-`knip-production`; no stash) and runs the same command there.
-Architecture does the same in `$HEIMDALL_TMP/architecture-base` and skips that
-baseline run when the branch has no error-severity violations. ESLint uses
-`$HEIMDALL_TMP/eslint-base` the same way, and skips that run when every finding
-is already on an added line. The merge-base copy resolves the repo's own
+Knip's JSON reporter is parsed from stdout. Heimdall materializes the merge-base
+once per run, on first use, as one shared copy at `$HEIMDALL_TMP/merge-base` (no
+stash). `eslint`, `knip`, `knip-production`, and `architecture` each run the
+same command there. Architecture skips that baseline run when the branch has no
+error-severity violations. ESLint skips it when every finding is already on an
+added line. The merge-base copy resolves the repo's own
 workspace packages to the base copy's source; third-party packages are shared
 from the live install.
 
