@@ -11,6 +11,7 @@ import {
   commandFailureStep,
   gateInterruptReason,
   killActiveProcessGroups,
+  registerActiveCleanup,
   runCommand as defaultRunCommand,
   type RunCommandFn,
 } from './command.js';
@@ -80,6 +81,9 @@ export type RunGateOptions = {
 };
 
 const MAX_OLD_SPACE_SIZE_FLAG_RE = /^--max[-_]old[-_]space[-_]size(?:=(.*))?$/;
+
+/** Per-command teardown timeout after an interrupt so stuck teardown cannot hold shutdown for 5 minutes. */
+const INTERRUPT_TEARDOWN_TIMEOUT_MS = 15_000;
 
 type ExistingNodeHeap = {
   readonly mb?: number;
@@ -227,13 +231,14 @@ async function runShellList(
   runCommand: RunCommandFn,
   abortSignal: AbortSignal | undefined,
   nodeHeap: NodeHeap,
+  timeoutMs: number = DEFAULT_STEP_TIMEOUT_MS,
 ): Promise<StepResult | undefined> {
   for (const [index, command] of commands.entries()) {
     const result = await runCommand(command, cwd, env, {
-      timeoutMs: DEFAULT_STEP_TIMEOUT_MS,
+      timeoutMs,
       ...(abortSignal !== undefined ? { signal: abortSignal } : {}),
     });
-    const failure = classifyCommandFailure(label, command, result, DEFAULT_STEP_TIMEOUT_MS, {
+    const failure = classifyCommandFailure(label, command, result, timeoutMs, {
       cwd,
       nodeHeap,
       commandKey: `${label}[${index}] ${JSON.stringify(command)}`,
@@ -680,6 +685,12 @@ async function runGateWithHeap(
       // Best-effort; never mask the gate outcome or throw in an exit hook.
     }
   };
+  let activeTeardownAbort: AbortController | undefined;
+  const forceCleanup = (): void => {
+    activeTeardownAbort?.abort('forced');
+    cleanupTmp();
+  };
+  const unregisterCleanup = registerActiveCleanup(forceCleanup);
   const onProcessExit = (): void => {
     killActiveProcessGroups({ immediate: true });
     cleanupTmp();
@@ -701,17 +712,29 @@ async function runGateWithHeap(
       [LEGACY_CONFIG_DIR_ENV]: configDir,
     };
     const steps: StepResult[] = [];
-    // Teardown still runs after SIGINT/SIGTERM/SIGHUP so setup resources are not left up.
+    // Teardown still runs after SIGINT/SIGTERM/SIGHUP so setup resources are not left up,
+    // but with a bounded timeout and abort signal so a hung teardown cannot stall shutdown.
     const finish = async (): Promise<GateOutcome> => {
-      const teardownError = await runShellList(
-        config.teardown,
-        'teardown',
-        repoRoot,
-        env,
-        runCommand,
-        undefined,
-        nodeHeap.state,
-      );
+      const interrupted = abortSignal?.aborted === true;
+      const teardownAbort = interrupted ? new AbortController() : undefined;
+      const teardownSignal = teardownAbort !== undefined ? teardownAbort.signal : abortSignal;
+      const teardownTimeoutMs = interrupted ? INTERRUPT_TEARDOWN_TIMEOUT_MS : DEFAULT_STEP_TIMEOUT_MS;
+      activeTeardownAbort = teardownAbort;
+      let teardownError: StepResult | undefined;
+      try {
+        teardownError = await runShellList(
+          config.teardown,
+          'teardown',
+          repoRoot,
+          env,
+          runCommand,
+          teardownSignal,
+          nodeHeap.state,
+          teardownTimeoutMs,
+        );
+      } finally {
+        activeTeardownAbort = undefined;
+      }
       if (teardownError) {
         steps.push(teardownError);
       }
@@ -801,6 +824,7 @@ async function runGateWithHeap(
     return await finish();
   } finally {
     process.off('exit', onProcessExit);
+    unregisterCleanup();
     cleanupTmp();
   }
 }

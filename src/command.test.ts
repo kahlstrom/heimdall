@@ -7,6 +7,8 @@ import {
   combinedOutput,
   commandFailureReason,
   killActiveProcessGroups,
+  registerActiveCleanup,
+  runActiveCleanups,
   runCommand,
 } from './command.js';
 import { isProcessAlive, nodeCommand, waitForFile } from '../test/helpers/process.js';
@@ -668,5 +670,37 @@ describe('killActiveProcessGroups', () => {
         expect(signalsSent()).toEqual([]);
       },
     );
+  });
+});
+
+describe('registerActiveCleanup', () => {
+  it('CONTRACT: runs registered callbacks synchronously on runActiveCleanups, isolates throws, and drops unregistered ones', () => {
+    const events: string[] = [];
+    const dropFirst = registerActiveCleanup(() => {
+      events.push('first');
+    });
+    const dropThrowing = registerActiveCleanup(() => {
+      throw new Error('cleanup failed');
+    });
+    const dropRemoved = registerActiveCleanup(() => {
+      events.push('removed');
+    });
+    const dropSecond = registerActiveCleanup(() => {
+      events.push('second');
+    });
+
+    try {
+      dropRemoved();
+      expect(() => runActiveCleanups()).not.toThrow();
+      expect(events).toEqual(['first', 'second']);
+    } finally {
+      dropFirst();
+      dropThrowing();
+      dropSecond();
+    }
+
+    events.length = 0;
+    runActiveCleanups();
+    expect(events).toEqual([]);
   });
 });

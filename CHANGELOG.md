@@ -33,6 +33,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Force-exit on a second `SIGINT`, `SIGTERM`, or `SIGHUP` while shutting down
+  in `startGateCli` (synchronously SIGKILLing every live child process group
+  via `killActiveProcessGroups({ immediate: true })`, removing the active run
+  tmp folder via `registerActiveCleanup` / `runActiveCleanups`, writing a
+  one-line `GATE ERROR: heimdall interrupted (<signal>, forced)` message, and
+  exiting 2 while keeping the first signal graceful), and bound post-interrupt
+  `teardown` commands in `runner.ts` with a 15000 ms timeout
+  (`INTERRUPT_TEARDOWN_TIMEOUT_MS`) and an abort signal (while keeping the
+  300000 ms default timeout for non-interrupted `setup`/`teardown` and
+  aborting a running `teardown` if an interrupt arrives during it).
 - Handle `SIGHUP` in `startGateCli` like `SIGTERM` (graceful abort, teardown,
   and GATE ERROR exit 2 naming `SIGHUP`), track live spawned process groups in
   `src/command.ts` (`killActiveProcessGroups`, with graceful SIGTERM→SIGKILL

@@ -3,6 +3,7 @@
  * never Node's default 1 which agents read as red. Stdio is flushed before
  * exit so a piped `HEIMDALL SUMMARY` is not truncated (nodejs/node#6379).
  */
+import { killActiveProcessGroups, runActiveCleanups } from './command.js';
 import { EXIT_GATE_ERROR, errorMessage, type ExitCode } from './types.js';
 import type { CliIo } from './main.js';
 
@@ -111,10 +112,26 @@ function onStreamError(stream: NodeJS.WritableStream, handler: (cause: unknown) 
 
 const STOP_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
 
-function installStopHandlers(proc: CliRuntime, abort: AbortController): () => void {
+type StopState = {
+  forced: boolean;
+};
+
+function installStopHandlers(proc: CliRuntime, abort: AbortController, state: StopState): () => void {
   const entries = STOP_SIGNALS.map((signal) => {
     const listener = (): void => {
-      abort.abort(signal);
+      if (!abort.signal.aborted) {
+        abort.abort(signal);
+        return;
+      }
+      if (state.forced) {
+        return;
+      }
+      state.forced = true;
+      killActiveProcessGroups({ immediate: true });
+      runActiveCleanups();
+      writeGateError(proc.stderr, `heimdall interrupted (${signal}, forced)`);
+      proc.exitCode = EXIT_GATE_ERROR;
+      proc.exit(EXIT_GATE_ERROR);
     };
     proc.on(signal, listener);
     return [signal, listener] as const;
@@ -154,18 +171,23 @@ export async function startGateCli(options: StartGateCliOptions = {}): Promise<v
   setBlockingStdio(proc);
   installCrashGuards(proc);
   const abort = new AbortController();
-  const uninstallStop = installStopHandlers(proc, abort);
+  const stopState: StopState = { forced: false };
+  const uninstallStop = installStopHandlers(proc, abort, stopState);
   try {
     const loaded = await (options.loadMain ?? (() => import('./main.js')))();
     const argv = options.argv ?? proc.argv.slice(2);
     const cwd = options.cwd ?? proc.cwd();
     const code = await loaded.main(argv, cwd, proc, abort.signal);
-    proc.exitCode = code;
-    await flushStdio(proc);
+    if (!stopState.forced) {
+      proc.exitCode = code;
+      await flushStdio(proc);
+    }
   } catch (cause) {
-    writeGateError(proc.stderr, `unexpected exception: ${errorMessage(cause)}`);
-    proc.exitCode = EXIT_GATE_ERROR;
-    await flushStdio(proc);
+    if (!stopState.forced) {
+      writeGateError(proc.stderr, `unexpected exception: ${errorMessage(cause)}`);
+      proc.exitCode = EXIT_GATE_ERROR;
+      await flushStdio(proc);
+    }
   } finally {
     uninstallStop();
   }

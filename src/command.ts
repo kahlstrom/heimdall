@@ -123,14 +123,42 @@ function killProcessGroup(pid: number, signal: NodeJS.Signals, extraPids: readon
   }
 }
 
-const activeProcessGroups = new Set<number>();
+const activeProcessGroups = new Map<number, () => void>();
+const activeCleanups = new Set<() => void>();
 
-function trackProcessGroup(child: ChildProcess): void {
+/**
+ * Register a synchronous cleanup callback for the active run (such as removing
+ * the run's tmp folder on a forced second-signal exit). Returns an unregister
+ * function to call in `finally`.
+ */
+export function registerActiveCleanup(cleanup: () => void): () => void {
+  activeCleanups.add(cleanup);
+  return () => {
+    activeCleanups.delete(cleanup);
+  };
+}
+
+/**
+ * Run every registered synchronous cleanup callback best-effort. Called on a
+ * forced second-signal exit so tmp folders are removed synchronously before
+ * `process.exit(2)`.
+ */
+export function runActiveCleanups(): void {
+  for (const cleanup of [...activeCleanups]) {
+    try {
+      cleanup();
+    } catch {
+      // Best-effort; never block forced exit.
+    }
+  }
+}
+
+function trackProcessGroup(child: ChildProcess, onForceKill: () => void): void {
   const pid = child.pid;
   if (pid === undefined) {
     return;
   }
-  activeProcessGroups.add(pid);
+  activeProcessGroups.set(pid, onForceKill);
   const untrack = (): void => {
     activeProcessGroups.delete(pid);
   };
@@ -178,15 +206,16 @@ type KillActiveProcessGroupsOptions = {
  * `exit` hooks to send SIGKILL synchronously without timers.
  */
 export function killActiveProcessGroups(options: KillActiveProcessGroupsOptions = {}): void {
-  const pids = [...activeProcessGroups];
+  const entries = [...activeProcessGroups.entries()];
   if (options.immediate === true) {
-    for (const pid of pids) {
+    for (const [pid, onForceKill] of entries) {
+      onForceKill();
       const extra = pidsInTree(pid);
       killProcessGroup(pid, 'SIGKILL', extra);
     }
     return;
   }
-  for (const pid of pids) {
+  for (const [pid] of entries) {
     terminateProcessGroup(pid);
   }
 }
@@ -230,11 +259,10 @@ export const runCommand: RunCommandFn = (command, cwd, env, options) => {
       return;
     }
 
-    trackProcessGroup(child);
-
     let settled = false;
     let timedOut = false;
     let terminating = false;
+    let forceKilled = false;
     let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
     let closePayload: { code: number | null; signal: NodeJS.Signals | null } | undefined;
 
@@ -276,7 +304,7 @@ export const runCommand: RunCommandFn = (command, cwd, env, options) => {
     };
 
     const terminate = (kind: 'timeout' | 'cap' | 'abort'): void => {
-      if (terminating || settled) {
+      if (terminating || settled || forceKilled) {
         return;
       }
       terminating = true;
@@ -300,6 +328,17 @@ export const runCommand: RunCommandFn = (command, cwd, env, options) => {
     function handleAbort(): void {
       terminate('abort');
     }
+
+    trackProcessGroup(child, () => {
+      forceKilled = true;
+      if (timeoutTimer !== undefined) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = undefined;
+      }
+      if (abortSignal !== undefined) {
+        abortSignal.removeEventListener('abort', handleAbort);
+      }
+    });
 
     if (child.stdout === null || child.stderr === null) {
       terminate('abort');

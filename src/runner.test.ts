@@ -4,9 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { CONFIG_DIR_ENV, DEPRECATED_CONFIG_WARNING, LEGACY_CONFIG_DIR_ENV, TMP_ENV, LEGACY_TMP_ENV } from './config.js';
-import { runCommand as realRunCommand } from './command.js';
+import { runCommand as realRunCommand, type RunCommandOptions } from './command.js';
 import { formatFinding, formatReport } from './report.js';
 import { runGate } from './runner.js';
+import { DEFAULT_STEP_TIMEOUT_MS } from './types.js';
 import {
   commandResult as result,
   failFindings,
@@ -2540,6 +2541,230 @@ describe('run tmpDir and exit-hook cleanup', () => {
       }
       expect(process.listeners('exit')).toEqual(before);
     }, {
+      steps: { tests: { command: 'npm test' } },
+      teardown: ['echo down'],
+    });
+  });
+});
+
+describe('teardown interrupt bounds', () => {
+  it('CONTRACT: after an interrupt, teardown gets a 15000ms timeout and abort signal, and timing out reports a teardown error naming 15000ms', async () => {
+    await seededRepo(async (repo) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        const abort = new AbortController();
+        let teardownOptions: RunCommandOptions | undefined;
+        let markTeardownStarted!: () => void;
+        const teardownStarted = new Promise<void>((resolve) => {
+          markTeardownStarted = resolve;
+        });
+
+        const pending = runGate({
+          cwd: repo,
+          abortSignal: abort.signal,
+          runCommand: async (command, cwd, env, options) => {
+            if (command === 'npm test') {
+              abort.abort('SIGINT');
+              return result({ exitCode: null, signal: 'SIGTERM' });
+            }
+            teardownOptions = options;
+            markTeardownStarted();
+            const budget = options?.timeoutMs ?? DEFAULT_STEP_TIMEOUT_MS;
+            await new Promise<void>((resolve) => {
+              setTimeout(resolve, budget);
+            });
+            return result({ exitCode: null, signal: 'SIGKILL', timedOut: true });
+          },
+        });
+
+        await teardownStarted;
+        expect(teardownOptions?.timeoutMs).toBe(15_000);
+        expect(teardownOptions?.signal).toBeDefined();
+        expect(teardownOptions?.signal?.aborted).toBe(false);
+
+        await vi.advanceTimersByTimeAsync(15_000);
+        const outcome = await pending;
+
+        expect(outcome.kind).toBe('error');
+        expect(outcome.exitCode).toBe(2);
+        const teardownStep = outcome.steps.find((step) => step.name === 'teardown');
+        expect(teardownStep).toEqual({
+          kind: 'error',
+          name: 'teardown',
+          reason: 'teardown timed out after 15000ms',
+        });
+        const report = formatReport(outcome);
+        expect(report).toContain('GATE ERROR: heimdall interrupted (SIGINT)');
+        expect(report).toContain('teardown        GATE ERROR  (teardown timed out after 15000ms)');
+      } finally {
+        vi.useRealTimers();
+      }
+    }, {
+      steps: { tests: { command: 'npm test' } },
+      teardown: ['slow-teardown'],
+    });
+  });
+
+  it('CONTRACT: after an interrupt, a real SIGTERM-ignoring teardown is SIGKILLed after the 15000ms timeout plus grace and reports the timeout', async () => {
+    const realSetTimeout = globalThis.setTimeout;
+    const waitRealUntil = async (predicate: () => boolean, timeoutMs = 10_000): Promise<void> => {
+      const started = Date.now();
+      while (!predicate()) {
+        if (Date.now() - started > timeoutMs) {
+          throw new Error('timed out waiting for teardown readiness');
+        }
+        await new Promise<void>((resolve) => {
+          realSetTimeout(resolve, 10);
+        });
+      }
+    };
+
+    await seededRepo(async (repo) => {
+      const pidFile = path.join(repo, 'teardown.pid');
+      const pidTmp = `${pidFile}.tmp`;
+      const teardownCmd = nodeCommand(
+        `process.on('SIGTERM', () => {}); const fs = require('node:fs'); fs.writeFileSync(${JSON.stringify(pidTmp)}, String(process.pid)); fs.renameSync(${JSON.stringify(pidTmp)}, ${JSON.stringify(pidFile)}); setInterval(() => {}, 1000);`,
+      );
+      writeGateConfig(repo, {
+        steps: { tests: { command: 'npm test' } },
+        teardown: [teardownCmd],
+      });
+      commitAll(repo, 'configure hanging teardown');
+
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const abort = new AbortController();
+      let teardownPid: number | undefined;
+      const killSpy = vi.spyOn(process, 'kill');
+      const pending = runGate({
+        cwd: repo,
+        abortSignal: abort.signal,
+        runCommand: async (command, cwd, env, options) => {
+          if (command === 'npm test') {
+            abort.abort('SIGTERM');
+            return result({ exitCode: null, signal: 'SIGTERM' });
+          }
+          return realRunCommand(command, cwd, env, options);
+        },
+      });
+
+      try {
+        await waitRealUntil(() => fs.existsSync(pidFile));
+        teardownPid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+        expect(isProcessAlive(teardownPid)).toBe(true);
+
+        killSpy.mockClear();
+        vi.advanceTimersByTime(15_000);
+        const afterTimeout = killSpy.mock.calls.map((call) => call[1]);
+        expect(afterTimeout).toContain('SIGTERM');
+        expect(afterTimeout).not.toContain('SIGKILL');
+        expect(isProcessAlive(teardownPid)).toBe(true);
+
+        vi.advanceTimersByTime(200);
+        const afterGrace = killSpy.mock.calls.map((call) => call[1]);
+        expect(afterGrace).toContain('SIGKILL');
+
+        await waitRealUntil(() => teardownPid !== undefined && !isProcessAlive(teardownPid));
+        expect(isProcessAlive(teardownPid)).toBe(false);
+
+        vi.advanceTimersByTime(200);
+        const outcome = await pending;
+        expect(outcome.kind).toBe('error');
+        expect(outcome.exitCode).toBe(2);
+        const teardownStep = outcome.steps.find((step) => step.name === 'teardown');
+        expect(teardownStep).toEqual({
+          kind: 'error',
+          name: 'teardown',
+          reason: 'teardown timed out after 15000ms',
+        });
+        expect(formatReport(outcome)).toContain('teardown        GATE ERROR  (teardown timed out after 15000ms)');
+      } finally {
+        killSpy.mockRestore();
+        vi.useRealTimers();
+        if (teardownPid !== undefined && isProcessAlive(teardownPid)) {
+          try {
+            process.kill(teardownPid, 'SIGKILL');
+          } catch {
+            // already gone
+          }
+        }
+        await pending;
+      }
+    });
+  });
+
+  it('CONTRACT: an interrupt arriving during teardown aborts the teardown command via its abort signal', async () => {
+    await seededRepo(async (repo) => {
+      const abort = new AbortController();
+      let teardownOptions: RunCommandOptions | undefined;
+      let markTeardownStarted!: () => void;
+      const teardownStarted = new Promise<void>((resolve) => {
+        markTeardownStarted = resolve;
+      });
+
+      const pending = runGate({
+        cwd: repo,
+        abortSignal: abort.signal,
+        runCommand: async (command, cwd, env, options) => {
+          if (command === 'npm test') {
+            return result({ exitCode: 0, stdout: 'ok\n' });
+          }
+          teardownOptions = options;
+          markTeardownStarted();
+          await new Promise<void>((resolve) => {
+            if (options?.signal === undefined || options.signal.aborted) {
+              resolve();
+              return;
+            }
+            options.signal.addEventListener('abort', () => resolve(), { once: true });
+          });
+          return result({ exitCode: null, signal: 'SIGTERM' });
+        },
+      });
+
+      await teardownStarted;
+      expect(teardownOptions?.timeoutMs).toBe(DEFAULT_STEP_TIMEOUT_MS);
+      expect(teardownOptions?.signal).toBe(abort.signal);
+
+      abort.abort('SIGINT');
+      const outcome = await pending;
+      expect(outcome.kind).toBe('error');
+      expect(outcome.exitCode).toBe(2);
+      if (outcome.kind === 'error') {
+        expect(outcome.reason).toBe('heimdall interrupted (SIGINT)');
+      }
+      expect(outcome.steps.find((step) => step.name === 'teardown')).toEqual({
+        kind: 'error',
+        name: 'teardown',
+        reason: 'heimdall interrupted (SIGINT)',
+      });
+    }, {
+      steps: { tests: { command: 'npm test' } },
+      teardown: ['slow-teardown'],
+    });
+  });
+
+  it('GUARD: without an interrupt, setup and teardown keep the 300000ms default timeout and green outcome', async () => {
+    await seededRepo(async (repo) => {
+      for (const abortSignal of [undefined, new AbortController().signal]) {
+        const seen: Array<{ readonly command: string; readonly timeoutMs: number | undefined }> = [];
+        const outcome = await runGate({
+          cwd: repo,
+          ...(abortSignal !== undefined ? { abortSignal } : {}),
+          runCommand: async (command, cwd, env, options) => {
+            seen.push({ command, timeoutMs: options?.timeoutMs });
+            return result({ exitCode: 0, stdout: 'ok\n' });
+          },
+        });
+        expect(outcome.kind).toBe('green');
+        expect(outcome.exitCode).toBe(0);
+        expect(seen).toEqual([
+          { command: 'echo up', timeoutMs: DEFAULT_STEP_TIMEOUT_MS },
+          { command: 'npm test', timeoutMs: DEFAULT_STEP_TIMEOUT_MS },
+          { command: 'echo down', timeoutMs: DEFAULT_STEP_TIMEOUT_MS },
+        ]);
+      }
+    }, {
+      setup: ['echo up'],
       steps: { tests: { command: 'npm test' } },
       teardown: ['echo down'],
     });
