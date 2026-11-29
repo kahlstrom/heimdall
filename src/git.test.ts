@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import * as gitModule from './git.js';
 import {
   currentBranchName,
   enclosingGitRoot,
@@ -445,6 +446,27 @@ describe('runGit', () => {
         expect(result.error).toMatch(/Needed a single revision|unknown revision|ambiguous argument/i);
       }
     });
+  });
+
+  it('CONTRACT: reports the buffer limit on ENOBUFS instead of failed to start', async () => {
+    await withTempRepo(async (repo) => {
+      writeRepoFile(repo, 'big.txt', 'seed\n');
+      commitAll(repo, 'initial');
+      git(repo, ['checkout', '-q', '-b', 'feat']);
+      writeRepoFile(repo, 'big.txt', `${'x'.repeat(1023)}\n`.repeat(33 * 1024));
+      const result = runGit(['diff', '-U0', 'main'], repo);
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.error).toMatch(/32 MiB/);
+        expect(result.error).toMatch(/buffer limit/i);
+        expect(result.error).not.toMatch(/failed to start/i);
+      }
+    });
+  });
+
+  it('CONTRACT: removes unifiedDiffForPath from src/git.ts exports', () => {
+    expect('unifiedDiffForPath' in gitModule).toBe(false);
+    expect('unifiedDiff' in gitModule).toBe(true);
   });
 });
 

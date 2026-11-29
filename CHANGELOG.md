@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Run `git diff -U0 -M` once per run in `loadDiffScope` via `unifiedDiff`
+  (removing `unifiedDiffForPath`) and split the output per file instead of
+  running a separate `git diff` per changed path. Per-file sections are
+  validated against `listChangedPaths` name-status entries (same paths,
+  renames, copies, and typechanges) so any mismatch is a GATE ERROR naming
+  the path, and `runGit` reports `ENOBUFS` output overflow as a GATE ERROR
+  naming the 32 MiB buffer limit.
 - Share one lazily materialized merge-base copy per run (`$HEIMDALL_TMP/merge-base`,
   owned by `runner.ts` and removed in its `finally` block) across `eslint`,
   `knip`, `knip-production`, and `architecture` instead of materializing and

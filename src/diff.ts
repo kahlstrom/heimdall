@@ -8,14 +8,40 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { listChangedPaths, listUntrackedPaths, unifiedDiffForPath, type ResolvedBaseRef } from './git.js';
+import {
+  listChangedPaths,
+  listUntrackedPaths,
+  unifiedDiff,
+  type DiffPathEntry,
+  type ResolvedBaseRef,
+} from './git.js';
 import { err, errorMessage, ok, type DiffScope, type Finding, type Result } from './types.js';
 
 const HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+const DIFF_GIT_PREFIX = 'diff --git ';
+const OCTAL_ESCAPE = /^[0-3][0-7]{2}$/;
+const SIMPLE_GIT_ESCAPES: Readonly<Record<string, number>> = {
+  a: 0x07,
+  b: 0x08,
+  f: 0x0c,
+  n: 0x0a,
+  r: 0x0d,
+  t: 0x09,
+  v: 0x0b,
+  '\\': 0x5c,
+  '"': 0x22,
+};
 
-function isBinaryDiff(diffText: string): boolean {
-  return /^(?:Binary files |GIT binary patch)/m.test(diffText);
-}
+type DiffSection = {
+  readonly srcPath: string;
+  readonly dstPath: string;
+  readonly kind: 'change' | 'rename' | 'copy';
+  readonly deletedFile: boolean;
+  readonly newFile: boolean;
+  readonly binary: boolean;
+  readonly plusPath: string | undefined;
+  readonly hunks: string;
+};
 
 /**
  * 1-based line count. A trailing newline does not create an extra line, so the
@@ -94,20 +120,85 @@ export function parseChangedNewLines(diffText: string): Result<Set<number>> {
   return ok(lines);
 }
 
+function readQuotedGitToken(
+  text: string,
+  start: number,
+): Result<{ readonly value: string; readonly next: number }> {
+  const bytes: number[] = [];
+  let index = start + 1;
+  while (index < text.length) {
+    const ch = text.charAt(index);
+    if (ch === '"') {
+      return ok({ value: Buffer.from(bytes).toString('utf8'), next: index + 1 });
+    }
+    if (ch === '\\') {
+      const escaped = text.charAt(index + 1);
+      if (escaped === '') {
+        return err(`unterminated escape in git path ${JSON.stringify(text)}`);
+      }
+      const simple = SIMPLE_GIT_ESCAPES[escaped];
+      if (simple !== undefined) {
+        bytes.push(simple);
+        index += 2;
+        continue;
+      }
+      const octal = text.slice(index + 1, index + 4);
+      if (OCTAL_ESCAPE.test(octal)) {
+        bytes.push(Number.parseInt(octal, 8));
+        index += 4;
+        continue;
+      }
+      return err(`unsupported escape \\${escaped} in git path ${JSON.stringify(text)}`);
+    }
+    const codePoint = text.codePointAt(index);
+    if (codePoint === undefined) {
+      break;
+    }
+    const charStr = String.fromCodePoint(codePoint);
+    for (const byte of Buffer.from(charStr, 'utf8')) {
+      bytes.push(byte);
+    }
+    index += charStr.length;
+  }
+  return err(`unterminated quoted git path ${JSON.stringify(text)}`);
+}
+
+function unquoteGitPath(token: string): Result<string> {
+  if (!token.startsWith('"')) {
+    return ok(token);
+  }
+  const parsed = readQuotedGitToken(token, 0);
+  if (!parsed.ok) {
+    return parsed;
+  }
+  if (parsed.value.next !== token.length) {
+    return err(`trailing characters after quoted git path ${JSON.stringify(token)}`);
+  }
+  return ok(parsed.value.value);
+}
+
 /**
  * Destination path from a `+++ ` line, or undefined for `/dev/null` / missing.
  * A `+++` line that is not `b/`-prefixed is a GATE ERROR: user git config
  * (noprefix, mnemonicPrefix) leaked into the parse.
  */
 function parsePlusPath(raw: string): Result<string | undefined> {
-  const rest = raw.startsWith('+++ ') ? raw.slice('+++ '.length).trim() : raw.trim();
-  if (rest === '/dev/null' || rest === '') {
+  const afterPrefix = raw.startsWith('+++ ') ? raw.slice('+++ '.length) : raw;
+  const trimmedTab = afterPrefix.endsWith('\t') ? afterPrefix.slice(0, -1) : afterPrefix;
+  if (trimmedTab === '/dev/null' || trimmedTab === '') {
     return ok(undefined);
   }
-  if (!rest.startsWith('b/')) {
+  const unquoted = unquoteGitPath(trimmedTab);
+  if (!unquoted.ok) {
+    return err(`invalid git diff +++ path: ${unquoted.error}`);
+  }
+  if (unquoted.value === '/dev/null' || unquoted.value === '') {
+    return ok(undefined);
+  }
+  if (!unquoted.value.startsWith('b/')) {
     return err(`git diff +++ line did not use dst prefix b/: ${raw}`);
   }
-  return ok(rest.slice(2));
+  return ok(unquoted.value.slice(2));
 }
 
 function sameExistingPath(left: string, right: string): boolean {
@@ -227,53 +318,347 @@ function allLineNumbers(filePath: string, repoRoot: string): Result<Set<number>>
   }
 }
 
-function plusPathFromDiff(diffText: string): Result<string | undefined> {
-  for (const raw of diffText.split('\n')) {
-    if (raw.startsWith('+++ ')) {
-      return parsePlusPath(raw);
+function parseDiffGitHeader(
+  raw: string,
+  paired?: { readonly src: string; readonly dst: string },
+): Result<{ readonly srcPath: string; readonly dstPath: string }> {
+  const rest = raw.slice(DIFF_GIT_PREFIX.length);
+  let rawSrc: string;
+  let rawDst: string;
+
+  if (rest.startsWith('"')) {
+    const first = readQuotedGitToken(rest, 0);
+    if (!first.ok) {
+      return err(`invalid git diff header ${JSON.stringify(raw)}: ${first.error}`);
+    }
+    if (rest.charAt(first.value.next) !== ' ') {
+      return err(`git diff header missing separator space: ${raw}`);
+    }
+    const second = unquoteGitPath(rest.slice(first.value.next + 1));
+    if (!second.ok) {
+      return err(`invalid git diff header ${JSON.stringify(raw)}: ${second.error}`);
+    }
+    rawSrc = first.value.value;
+    rawDst = second.value;
+  } else if (rest.endsWith('"')) {
+    const firstQuote = rest.indexOf('"');
+    if (firstQuote < 2 || rest.charAt(firstQuote - 1) !== ' ') {
+      return err(`git diff header missing separator space before quoted path: ${raw}`);
+    }
+    const second = unquoteGitPath(rest.slice(firstQuote));
+    if (!second.ok) {
+      return err(`invalid git diff header ${JSON.stringify(raw)}: ${second.error}`);
+    }
+    rawSrc = rest.slice(0, firstQuote - 1);
+    rawDst = second.value;
+  } else if (paired !== undefined) {
+    if (rest !== `a/${paired.src} b/${paired.dst}`) {
+      return err(
+        `git diff header ${JSON.stringify(raw)} does not match ${JSON.stringify(paired.src)} -> ${JSON.stringify(paired.dst)}`,
+      );
+    }
+    return ok({ srcPath: paired.src, dstPath: paired.dst });
+  } else {
+    if (rest.length >= 5 && rest.length % 2 === 1) {
+      const mid = (rest.length - 1) / 2;
+      const left = rest.slice(0, mid);
+      const right = rest.slice(mid + 1);
+      if (rest.charAt(mid) === ' ' && left.startsWith('a/') && right.startsWith('b/') && left.slice(2) === right.slice(2)) {
+        const filePath = left.slice(2);
+        return ok({ srcPath: filePath, dstPath: filePath });
+      }
+    }
+    return err(`git diff header did not use a/ and b/ prefixes for a matching path: ${raw}`);
+  }
+
+  if (!rawSrc.startsWith('a/') || !rawDst.startsWith('b/')) {
+    return err(`git diff header did not use a/ and b/ prefixes: ${raw}`);
+  }
+  const srcPath = rawSrc.slice(2);
+  const dstPath = rawDst.slice(2);
+  if (paired !== undefined && (srcPath !== paired.src || dstPath !== paired.dst)) {
+    return err(
+      `git diff header ${JSON.stringify(raw)} does not match ${JSON.stringify(paired.src)} -> ${JSON.stringify(paired.dst)}`,
+    );
+  }
+  if (paired === undefined && srcPath !== dstPath) {
+    return err(`git diff header ${JSON.stringify(raw)} has different paths without rename/copy metadata`);
+  }
+  return ok({ srcPath, dstPath });
+}
+
+function parseDiffSection(sectionLines: readonly string[]): Result<DiffSection> {
+  const headerLine = sectionLines[0];
+  if (headerLine === undefined || !headerLine.startsWith(DIFF_GIT_PREFIX)) {
+    return err(`expected git diff file header, got ${JSON.stringify(headerLine ?? '')}`);
+  }
+
+  let renameFrom: string | undefined;
+  let renameTo: string | undefined;
+  let copyFrom: string | undefined;
+  let copyTo: string | undefined;
+  let deletedFile = false;
+  let newFile = false;
+  let binary = false;
+  let plusPath: string | undefined;
+  let sawPlus = false;
+  let hunkStart = -1;
+
+  for (let index = 1; index < sectionLines.length; index += 1) {
+    const line = sectionLines[index];
+    if (line === undefined) {
+      continue;
+    }
+    if (HUNK_HEADER.test(line)) {
+      hunkStart = index;
+      break;
+    }
+    if (line.startsWith('rename from ')) {
+      const parsed = unquoteGitPath(line.slice('rename from '.length));
+      if (!parsed.ok) {
+        return err(`invalid rename from path: ${parsed.error}`);
+      }
+      renameFrom = parsed.value;
+    } else if (line.startsWith('rename to ')) {
+      const parsed = unquoteGitPath(line.slice('rename to '.length));
+      if (!parsed.ok) {
+        return err(`invalid rename to path: ${parsed.error}`);
+      }
+      renameTo = parsed.value;
+    } else if (line.startsWith('copy from ')) {
+      const parsed = unquoteGitPath(line.slice('copy from '.length));
+      if (!parsed.ok) {
+        return err(`invalid copy from path: ${parsed.error}`);
+      }
+      copyFrom = parsed.value;
+    } else if (line.startsWith('copy to ')) {
+      const parsed = unquoteGitPath(line.slice('copy to '.length));
+      if (!parsed.ok) {
+        return err(`invalid copy to path: ${parsed.error}`);
+      }
+      copyTo = parsed.value;
+    } else if (line.startsWith('deleted file mode ')) {
+      deletedFile = true;
+    } else if (line.startsWith('new file mode ')) {
+      newFile = true;
+    } else if (line.startsWith('Binary files ') || line === 'GIT binary patch') {
+      binary = true;
+    } else if (line.startsWith('+++ ')) {
+      if (sawPlus) {
+        return err(`duplicate +++ header in git diff section ${JSON.stringify(headerLine)}`);
+      }
+      const parsed = parsePlusPath(line);
+      if (!parsed.ok) {
+        return err(parsed.error);
+      }
+      plusPath = parsed.value;
+      sawPlus = true;
+    }
+  }
+
+  let kind: DiffSection['kind'] = 'change';
+  let paired: { readonly src: string; readonly dst: string } | undefined;
+  const hasRename = renameFrom !== undefined || renameTo !== undefined;
+  const hasCopy = copyFrom !== undefined || copyTo !== undefined;
+  if (hasRename && hasCopy) {
+    return err(`git diff section has both rename and copy headers: ${headerLine}`);
+  }
+  if (hasRename) {
+    if (renameFrom === undefined || renameTo === undefined) {
+      return err(`incomplete rename headers in git diff section: ${headerLine}`);
+    }
+    kind = 'rename';
+    paired = { src: renameFrom, dst: renameTo };
+  } else if (hasCopy) {
+    if (copyFrom === undefined || copyTo === undefined) {
+      return err(`incomplete copy headers in git diff section: ${headerLine}`);
+    }
+    kind = 'copy';
+    paired = { src: copyFrom, dst: copyTo };
+  }
+
+  const paths = parseDiffGitHeader(headerLine, paired);
+  if (!paths.ok) {
+    return paths;
+  }
+
+  return ok({
+    srcPath: paths.value.srcPath,
+    dstPath: paths.value.dstPath,
+    kind,
+    deletedFile,
+    newFile,
+    binary,
+    plusPath,
+    hunks: hunkStart === -1 ? '' : sectionLines.slice(hunkStart).join('\n'),
+  });
+}
+
+function splitUnifiedDiff(diffText: string): Result<readonly DiffSection[]> {
+  if (diffText === '') {
+    return ok([]);
+  }
+  const rawSections: string[][] = [];
+  let current: string[] | undefined;
+  for (const line of diffText.split('\n')) {
+    if (line.startsWith(DIFF_GIT_PREFIX)) {
+      current = [line];
+      rawSections.push(current);
+      continue;
+    }
+    if (current !== undefined) {
+      current.push(line);
+      continue;
+    }
+    if (line !== '') {
+      return err(`unexpected git diff line before first file header: ${line}`);
+    }
+  }
+
+  const sections: DiffSection[] = [];
+  for (const rawSection of rawSections) {
+    const parsed = parseDiffSection(rawSection);
+    if (!parsed.ok) {
+      return parsed;
+    }
+    sections.push(parsed.value);
+  }
+  return ok(sections);
+}
+
+function describeSection(section: DiffSection): string {
+  if (section.kind === 'rename') {
+    return `rename ${JSON.stringify(section.srcPath)} -> ${JSON.stringify(section.dstPath)}`;
+  }
+  if (section.kind === 'copy') {
+    return `copy ${JSON.stringify(section.srcPath)} -> ${JSON.stringify(section.dstPath)}`;
+  }
+  if (section.deletedFile) {
+    return `delete ${JSON.stringify(section.dstPath)}`;
+  }
+  if (section.newFile) {
+    return `add ${JSON.stringify(section.dstPath)}`;
+  }
+  return `modify ${JSON.stringify(section.dstPath)}`;
+}
+
+function validateSectionsForEntry(
+  entry: DiffPathEntry,
+  matched: readonly DiffSection[],
+): Result<void> {
+  if (entry.status === 'T') {
+    const validTypechange =
+      matched.length === 2 &&
+      matched.every((section) => section.kind === 'change' && section.srcPath === entry.path) &&
+      matched.some((section) => section.deletedFile) &&
+      matched.some((section) => section.newFile);
+    if (!validTypechange) {
+      return err(
+        `git diff typechange mismatch for ${JSON.stringify(entry.path)}: expected delete + add sections, got ${matched.map(describeSection).join(', ')}`,
+      );
+    }
+  } else {
+    const [section] = matched;
+    if (section === undefined || matched.length !== 1) {
+      return err(
+        `git diff returned ${matched.length} sections for ${JSON.stringify(entry.path)}, expected 1`,
+      );
+    }
+    if (entry.status === 'R') {
+      if (section.kind !== 'rename' || section.srcPath !== entry.origPath) {
+        return err(
+          `git diff rename mismatch for ${JSON.stringify(entry.path)}: expected rename from ${JSON.stringify(entry.origPath)}, got ${describeSection(section)}`,
+        );
+      }
+    } else if (entry.status === 'C') {
+      if (section.kind !== 'copy' || section.srcPath !== entry.origPath) {
+        return err(
+          `git diff copy mismatch for ${JSON.stringify(entry.path)}: expected copy from ${JSON.stringify(entry.origPath)}, got ${describeSection(section)}`,
+        );
+      }
+    } else if (entry.status === 'D') {
+      if (section.kind !== 'change' || section.srcPath !== entry.path || !section.deletedFile) {
+        return err(
+          `git diff status mismatch for deleted path ${JSON.stringify(entry.path)}: got ${describeSection(section)}`,
+        );
+      }
+    } else if (entry.status === 'A') {
+      if (section.kind !== 'change' || section.srcPath !== entry.path || !section.newFile) {
+        return err(
+          `git diff status mismatch for added path ${JSON.stringify(entry.path)}: got ${describeSection(section)}`,
+        );
+      }
+    } else if (entry.status === 'M') {
+      if (section.kind !== 'change' || section.srcPath !== entry.path || section.deletedFile || section.newFile) {
+        return err(
+          `git diff status mismatch for modified path ${JSON.stringify(entry.path)}: got ${describeSection(section)}`,
+        );
+      }
+    } else {
+      return err(`unexpected git name-status ${JSON.stringify(entry.status)} for ${JSON.stringify(entry.path)}`);
+    }
+  }
+
+  for (const section of matched) {
+    if (section.plusPath !== undefined && section.plusPath !== entry.path) {
+      return err(
+        `git diff +++ path ${JSON.stringify(section.plusPath)} does not match ${JSON.stringify(entry.path)}`,
+      );
     }
   }
   return ok(undefined);
 }
 
-function addedLinesForChangedPath(
-  repoRoot: string,
-  mergeBaseSha: string,
-  filePath: string,
-  status: string,
-  origPath: string | undefined,
+function addedLinesFromSections(
+  entry: DiffPathEntry,
+  matched: readonly DiffSection[],
 ): Result<Set<number> | undefined> {
-  if (status === 'D') {
+  if (entry.status === 'D') {
     return ok(new Set());
   }
-  const diff = unifiedDiffForPath(repoRoot, mergeBaseSha, filePath, origPath);
-  if (!diff.ok) {
-    return err(`failed to diff ${JSON.stringify(filePath)}: ${diff.error}`);
-  }
-  if (isBinaryDiff(diff.value)) {
+  if (matched.some((section) => section.binary)) {
     // Unknown line map: omit from addedLines so findings on this file stay.
     return ok(undefined);
   }
-  const plusPath = plusPathFromDiff(diff.value);
-  if (!plusPath.ok) {
-    return err(plusPath.error);
+  const combined = new Set<number>();
+  for (const section of matched) {
+    if (section.hunks === '') {
+      continue;
+    }
+    const added = parseChangedNewLines(section.hunks);
+    if (!added.ok) {
+      return err(`failed to parse diff for ${JSON.stringify(entry.path)}: ${added.error}`);
+    }
+    for (const line of added.value) {
+      combined.add(line);
+    }
   }
-  if (plusPath.value !== undefined && plusPath.value !== filePath) {
-    return err(
-      `git diff +++ path ${JSON.stringify(plusPath.value)} does not match ${JSON.stringify(filePath)}`,
-    );
-  }
-  const added = parseChangedNewLines(diff.value);
-  if (!added.ok) {
-    return err(`failed to parse diff for ${JSON.stringify(filePath)}: ${added.error}`);
-  }
-  return ok(added.value);
+  return ok(combined);
 }
 
 export function loadDiffScope(repoRoot: string, base: ResolvedBaseRef): Result<DiffScope> {
   const changed = listChangedPaths(repoRoot, base.mergeBaseSha);
   if (!changed.ok) {
     return err(`failed to diff against ${base.spec}: ${changed.error}`);
+  }
+
+  const diff = unifiedDiff(repoRoot, base.mergeBaseSha);
+  if (!diff.ok) {
+    return err(`failed to diff against ${base.spec}: ${diff.error}`);
+  }
+  const sections = splitUnifiedDiff(diff.value);
+  if (!sections.ok) {
+    return err(`failed to parse diff against ${base.spec}: ${sections.error}`);
+  }
+
+  const sectionsByDst = new Map<string, DiffSection[]>();
+  for (const section of sections.value) {
+    const group = sectionsByDst.get(section.dstPath);
+    if (group === undefined) {
+      sectionsByDst.set(section.dstPath, [section]);
+    } else {
+      group.push(section);
+    }
   }
 
   const addedByFile = new Map<string, Set<number>>();
@@ -287,19 +672,28 @@ export function loadDiffScope(repoRoot: string, base: ResolvedBaseRef): Result<D
     if (entry.status === 'R' && entry.origPath !== undefined && entry.origPath !== entry.path) {
       renamedFrom.set(entry.path, entry.origPath);
     }
-    const added = addedLinesForChangedPath(
-      repoRoot,
-      base.mergeBaseSha,
-      entry.path,
-      entry.status,
-      entry.origPath,
-    );
+    const matched = sectionsByDst.get(entry.path);
+    if (matched === undefined || matched.length === 0) {
+      return err(`git diff is missing a section for changed path ${JSON.stringify(entry.path)}`);
+    }
+    sectionsByDst.delete(entry.path);
+
+    const validated = validateSectionsForEntry(entry, matched);
+    if (!validated.ok) {
+      return err(validated.error);
+    }
+    const added = addedLinesFromSections(entry, matched);
     if (!added.ok) {
       return err(added.error);
     }
     if (added.value !== undefined) {
       addedByFile.set(entry.path, added.value);
     }
+  }
+
+  if (sectionsByDst.size > 0) {
+    const unexpected = [...sectionsByDst.keys()].sort().map((filePath) => JSON.stringify(filePath)).join(', ');
+    return err(`git diff returned unexpected section(s) not in name-status: ${unexpected}`);
   }
 
   const untracked = listUntrackedPaths(repoRoot);

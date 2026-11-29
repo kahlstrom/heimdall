@@ -10,7 +10,8 @@ import path from 'node:path';
 import { terminateChild } from './command.js';
 import { DEFAULT_STEP_TIMEOUT_MS, err, errorMessage, ok, type Result } from './types.js';
 
-const MAX_GIT_BUFFER = 32 * 1024 * 1024;
+const MAX_GIT_BUFFER_MIB = 32;
+const MAX_GIT_BUFFER = MAX_GIT_BUFFER_MIB * 1024 * 1024;
 
 /**
  * Isolate porcelain from the user's git config: quoted paths, color, and
@@ -31,7 +32,7 @@ const DIFF_HARDENING = ['--no-color', '--no-ext-diff', '--no-textconv'] as const
 
 const NAME_STATUS_CODES = new Set(['A', 'C', 'D', 'M', 'R', 'T']);
 
-type DiffPathEntry = {
+export type DiffPathEntry = {
   readonly status: string;
   readonly path: string;
   readonly origPath?: string;
@@ -60,12 +61,21 @@ function spawnExitError(label: string, status: number | null, stderr: string, st
   return `${label} failed with exit ${status ?? 'null'}`;
 }
 
+function isBufferOverflowError(cause: Error): boolean {
+  return ('code' in cause && cause.code === 'ENOBUFS') || cause.message.includes('ENOBUFS');
+}
+
 /**
  * Turn a spawnSync git result into a Result. Non-zero always includes stderr
  * so a GATE ERROR can show what git said.
  */
 function fromGitSpawn(args: readonly string[], result: SpawnSyncReturns<string | Buffer>): Result<string> {
   if (result.error) {
+    if (isBufferOverflowError(result.error)) {
+      return err(
+        `git ${args.join(' ')} output exceeded the ${MAX_GIT_BUFFER_MIB} MiB (${MAX_GIT_BUFFER} bytes) buffer limit`,
+      );
+    }
     return err(spawnStartError('git', args, result.error));
   }
   if (result.status !== 0) {
@@ -314,17 +324,11 @@ function parseStatusPorcelainZ(raw: string): Result<readonly string[]> {
 }
 
 /**
- * Unified `-U0` diff of one path versus the merge-base. Rename/copy entries
- * pass the old path too so git does not treat the new path as entirely added.
- * Paths are argv elements after `--`, never interpolated into a shell string.
+ * Unified `-U0` diff of the whole working tree versus the merge-base.
+ * Uses the same `-M` and hardening flags as `listChangedPaths` so per-file
+ * sections match name-status entries one-to-one.
  */
-export function unifiedDiffForPath(
-  cwd: string,
-  mergeBaseSha: string,
-  repoPath: string,
-  origPath?: string,
-): Result<string> {
-  const paths = origPath !== undefined ? [origPath, repoPath] : [repoPath];
+export function unifiedDiff(cwd: string, mergeBaseSha: string): Result<string> {
   return runGit(
     [
       'diff',
@@ -334,8 +338,6 @@ export function unifiedDiffForPath(
       '--src-prefix=a/',
       '--dst-prefix=b/',
       mergeBaseSha,
-      '--',
-      ...paths,
     ],
     cwd,
   );

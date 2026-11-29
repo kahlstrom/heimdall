@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -20,6 +21,7 @@ import {
 } from './diff.js';
 import { resolveBaseRef } from './git.js';
 import type { DiffScope, Finding } from './types.js';
+import { posixShellQuote, withFakeBinOnPath } from '../test/helpers/gate-test.js';
 import { commitAll, git, withTempRepo, writeRepoFile } from '../test/helpers/temp-repo.js';
 
 function addedLineNumbers(diff: string): number[] {
@@ -885,6 +887,281 @@ describe('loadDiffScope', () => {
         expect(scope.error).toMatch(/git /);
         expect(scope.error).toMatch(/failed:/);
         expect(scope.error.length).toBeGreaterThan('git diff failed:'.length);
+      }
+    });
+  });
+
+  it('CONTRACT: runs unified diff exactly once per run regardless of the number of changed files', async () => {
+    await withTempRepo(async (repo) => {
+      writeRepoFile(repo, 'src/mod.ts', 'export const a = 1;\n');
+      writeRepoFile(repo, 'src/old.ts', 'export const r1 = 1;\nexport const r2 = 2;\nexport const r3 = 3;\n');
+      writeRepoFile(repo, 'src/del.ts', 'export const gone = 1;\n');
+      fs.writeFileSync(path.join(repo, 'blob.bin'), Buffer.from([0, 1, 2, 0]));
+      commitAll(repo, 'initial');
+      git(repo, ['checkout', '-q', '-b', 'feat']);
+
+      const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+      const logDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-git-spy-'));
+      const logFile = path.join(logDir, 'calls.log');
+      const spyShim = [
+        '#!/bin/sh',
+        `printf '%s\\n' "$*" >> ${posixShellQuote(logFile)}`,
+        `exec ${posixShellQuote(realGit)} "$@"`,
+        '',
+      ].join('\n');
+
+      const readUnifiedDiffCalls = (): string[] => {
+        if (!fs.existsSync(logFile)) {
+          return [];
+        }
+        return fs
+          .readFileSync(logFile, 'utf8')
+          .split('\n')
+          .filter((line) => line.includes('diff -U0'));
+      };
+
+      try {
+        // 5 changed files (modified, added, renamed with edit, deleted, binary)
+        writeRepoFile(repo, 'src/mod.ts', 'export const a = 1;\nexport const a2 = 2;\n');
+        writeRepoFile(repo, 'src/added.ts', 'export const added = 1;\n');
+        git(repo, ['add', 'src/added.ts']);
+        git(repo, ['mv', 'src/old.ts', 'src/renamed.ts']);
+        writeRepoFile(
+          repo,
+          'src/renamed.ts',
+          'export const r1 = 1;\nexport const r2 = 2;\nexport const r3 = 3;\nexport const r4 = 4;\n',
+        );
+        fs.unlinkSync(path.join(repo, 'src/del.ts'));
+        fs.writeFileSync(path.join(repo, 'blob.bin'), Buffer.from([0, 9, 9, 0]));
+
+        const baseMany = resolveMainBase(repo);
+        await withFakeBinOnPath('git', spyShim, async () => {
+          const scope = loadDiffScope(repo, baseMany);
+          expect(scope.ok).toBe(true);
+          if (scope.ok) {
+            expect(scope.value.addedLines.get('src/mod.ts')).toEqual(new Set([2]));
+            expect(scope.value.addedLines.get('src/added.ts')).toEqual(new Set([1]));
+            expect(scope.value.addedLines.get('src/renamed.ts')).toEqual(new Set([4]));
+            expect(scope.value.addedLines.get('src/del.ts')).toEqual(new Set());
+            expect(scope.value.addedLines.has('blob.bin')).toBe(false);
+          }
+        });
+        const manyCalls = readUnifiedDiffCalls();
+        expect(manyCalls).toHaveLength(1);
+        expect(manyCalls[0]).not.toContain(' -- ');
+
+        // 0 changed files (clean tree on main)
+        fs.writeFileSync(logFile, '');
+        git(repo, ['reset', '--hard', '-q', 'main']);
+        const baseClean = resolveMainBase(repo);
+        await withFakeBinOnPath('git', spyShim, async () => {
+          const scope = loadDiffScope(repo, baseClean);
+          expect(scope.ok).toBe(true);
+        });
+        expect(readUnifiedDiffCalls()).toHaveLength(1);
+      } finally {
+        fs.rmSync(logDir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  it('GUARD: maps modified, added, renamed with edits, deleted, binary, mode-only, typechange, spaces, and non-ASCII paths', async () => {
+    await withTempRepo(async (repo) => {
+      writeRepoFile(repo, 'src/mod.ts', 'line1\nline2\nline3\n');
+      writeRepoFile(repo, 'src/old.ts', 'r1\nr2\nr3\nr4\n');
+      writeRepoFile(repo, 'src/del.ts', 'gone\n');
+      fs.mkdirSync(path.join(repo, 'assets'), { recursive: true });
+      fs.writeFileSync(path.join(repo, 'assets/gone.bin'), Buffer.from([0, 1, 2, 0]));
+      fs.writeFileSync(path.join(repo, 'assets/blob.bin'), Buffer.from([0, 3, 4, 0]));
+      writeRepoFile(repo, 'scripts/run.sh', '#!/bin/sh\necho ok\n');
+      writeRepoFile(repo, 'src/kind.txt', 'was-regular\n');
+      writeRepoFile(repo, 'src/a b/b c.ts', 'x1\nx2\n');
+      writeRepoFile(repo, 'src/old space.ts', 's1\ns2\ns3\ns4\n');
+      writeRepoFile(repo, 'src/café-日本語.ts', 'u1\nu2\n');
+      writeRepoFile(repo, 'src/über-old.ts', 'n1\nn2\nn3\nn4\n');
+      commitAll(repo, 'initial');
+      git(repo, ['checkout', '-q', '-b', 'feat']);
+
+      writeRepoFile(repo, 'src/mod.ts', 'line1\nline2-edited\nline3\nline4\n');
+      writeRepoFile(repo, 'src/added.ts', 'a1\na2\n');
+      writeRepoFile(repo, 'src/empty.ts', '');
+      git(repo, ['add', 'src/added.ts', 'src/empty.ts']);
+      git(repo, ['mv', 'src/old.ts', 'src/renamed.ts']);
+      writeRepoFile(repo, 'src/renamed.ts', 'r1\nr2\nr3\nr4\nr5\n');
+      fs.unlinkSync(path.join(repo, 'src/del.ts'));
+      fs.unlinkSync(path.join(repo, 'assets/gone.bin'));
+      fs.writeFileSync(path.join(repo, 'assets/blob.bin'), Buffer.from([0, 9, 9, 0]));
+      fs.chmodSync(path.join(repo, 'scripts/run.sh'), 0o755);
+      fs.unlinkSync(path.join(repo, 'src/kind.txt'));
+      fs.symlinkSync('mod.ts', path.join(repo, 'src/kind.txt'));
+      writeRepoFile(repo, 'src/a b/b c.ts', 'x1\nx2\nx3\n');
+      git(repo, ['mv', 'src/old space.ts', 'src/new space.ts']);
+      writeRepoFile(repo, 'src/new space.ts', 's1\ns2\ns3\ns4\ns5\n');
+      writeRepoFile(repo, 'src/café-日本語.ts', 'u1\nu2\nu3\n');
+      git(repo, ['mv', 'src/über-old.ts', 'src/über-new.ts']);
+      writeRepoFile(repo, 'src/über-new.ts', 'n1\nn2\nn3\nn4\nn5\n');
+      writeRepoFile(repo, 'src/naïve-add.ts', 'naïve\n');
+      git(repo, ['add', 'src/naïve-add.ts']);
+
+      const scope = mustLoadScope(repo);
+
+      expect(scope.addedLines.get('src/mod.ts')).toEqual(new Set([2, 4]));
+      expect(scope.addedLines.get('src/added.ts')).toEqual(new Set([1, 2]));
+      expect(scope.addedLines.get('src/empty.ts')).toEqual(new Set());
+      expect(scope.addedLines.get('src/renamed.ts')).toEqual(new Set([5]));
+      expect(scope.renamedFrom.get('src/renamed.ts')).toBe('src/old.ts');
+      expect(scope.changedFiles.has('src/old.ts')).toBe(true);
+      expect(scope.addedLines.get('src/del.ts')).toEqual(new Set());
+      expect(scope.changedFiles.has('src/del.ts')).toBe(true);
+      expect(scope.addedLines.get('assets/gone.bin')).toEqual(new Set());
+      expect(scope.changedFiles.has('assets/gone.bin')).toBe(true);
+      expect(scope.changedFiles.has('assets/blob.bin')).toBe(true);
+      expect(scope.addedLines.has('assets/blob.bin')).toBe(false);
+      expect(scope.changedFiles.has('scripts/run.sh')).toBe(true);
+      expect(scope.addedLines.get('scripts/run.sh')).toEqual(new Set());
+      expect(scope.changedFiles.has('src/kind.txt')).toBe(true);
+      expect(scope.addedLines.get('src/kind.txt')).toEqual(new Set([1]));
+      expect(scope.addedLines.get('src/a b/b c.ts')).toEqual(new Set([3]));
+      expect(scope.addedLines.get('src/new space.ts')).toEqual(new Set([5]));
+      expect(scope.renamedFrom.get('src/new space.ts')).toBe('src/old space.ts');
+      expect(scope.addedLines.get('src/café-日本語.ts')).toEqual(new Set([3]));
+      expect(scope.addedLines.get('src/über-new.ts')).toEqual(new Set([5]));
+      expect(scope.renamedFrom.get('src/über-new.ts')).toBe('src/über-old.ts');
+      expect(scope.addedLines.get('src/naïve-add.ts')).toEqual(new Set([1]));
+    });
+  });
+
+  it('CONTRACT: parses C-quoted paths containing quotes and backslashes in unified diff headers', async () => {
+    await withTempRepo(async (repo) => {
+      writeRepoFile(repo, 'src/quote"file.ts', 'q1\n');
+      writeRepoFile(repo, 'src/q"old.ts', 'a\nb\nc\nd\n');
+      writeRepoFile(repo, 'src/back\\slash.ts', 'bs1\n');
+      commitAll(repo, 'initial');
+      git(repo, ['checkout', '-q', '-b', 'feat']);
+
+      writeRepoFile(repo, 'src/quote"file.ts', 'q1\nq2\n');
+      git(repo, ['mv', 'src/q"old.ts', 'src/q"new.ts']);
+      writeRepoFile(repo, 'src/q"new.ts', 'a\nb\nc\nd\ne\n');
+      writeRepoFile(repo, 'src/back\\slash.ts', 'bs1\nbs2\n');
+
+      const scope = mustLoadScope(repo);
+      expect(scope.addedLines.get('src/quote"file.ts')).toEqual(new Set([2]));
+      expect(scope.addedLines.get('src/q"new.ts')).toEqual(new Set([5]));
+      expect(scope.renamedFrom.get('src/q"new.ts')).toBe('src/q"old.ts');
+      expect(scope.addedLines.get('src/back\\slash.ts')).toEqual(new Set([2]));
+    });
+  });
+
+  function unifiedDiffShim(realGit: string, transformBody: string): string {
+    return [
+      '#!/bin/sh',
+      'for arg in "$@"; do',
+      '  if [ "$arg" = "-U0" ]; then',
+      `    exec node -e ${posixShellQuote(
+        `const { execFileSync } = require('node:child_process'); ` +
+          `const realGit = ${JSON.stringify(realGit)}; ` +
+          `const args = process.argv.slice(1); ` +
+          transformBody,
+      )} -- "$@"`,
+      '  fi',
+      'done',
+      `exec ${posixShellQuote(realGit)} "$@"`,
+      '',
+    ].join('\n');
+  }
+
+  it('CONTRACT: returns a GATE ERROR naming the path when unified diff does not pair a rename from name-status', async () => {
+    await withTempRepo(async (repo) => {
+      writeRepoFile(repo, 'src/old.ts', 'r1\nr2\nr3\nr4\n');
+      writeRepoFile(repo, 'src/other.ts', 'o1\n');
+      commitAll(repo, 'initial');
+      git(repo, ['checkout', '-q', '-b', 'feat']);
+
+      git(repo, ['mv', 'src/old.ts', 'src/new.ts']);
+      writeRepoFile(repo, 'src/new.ts', 'r1\nr2\nr3\nr4\nr5\n');
+      writeRepoFile(repo, 'src/other.ts', 'o1\no2\n');
+
+      const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+      const shim = unifiedDiffShim(
+        realGit,
+        `const rewritten = args.map((a) => (a === '-M' ? '--no-renames' : a)); ` +
+          `process.stdout.write(execFileSync(realGit, rewritten));`,
+      );
+
+      const base = resolveMainBase(repo);
+      await withFakeBinOnPath('git', shim, async () => {
+        const scope = loadDiffScope(repo, base);
+        expect(scope.ok).toBe(false);
+        if (!scope.ok) {
+          expect(scope.error).toMatch(/rename/i);
+          expect(scope.error).toContain('src/new.ts');
+          expect(scope.error).toContain('src/old.ts');
+        }
+      });
+    });
+  });
+
+  it('CONTRACT: returns a GATE ERROR naming the path when unified diff is missing a section or has an unexpected section', async () => {
+    await withTempRepo(async (repo) => {
+      writeRepoFile(repo, 'src/a.ts', 'a1\n');
+      writeRepoFile(repo, 'src/b.ts', 'b1\n');
+      commitAll(repo, 'initial');
+      git(repo, ['checkout', '-q', '-b', 'feat']);
+      writeRepoFile(repo, 'src/a.ts', 'a1\na2\n');
+      writeRepoFile(repo, 'src/b.ts', 'b1\nb2\n');
+
+      const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+      const base = resolveMainBase(repo);
+
+      // Missing section for src/b.ts
+      const missingSectionShim = unifiedDiffShim(
+        realGit,
+        `const out = execFileSync(realGit, args, { encoding: 'utf8' }); ` +
+          `const idx = out.indexOf('diff --git a/src/b.ts b/src/b.ts'); ` +
+          `process.stdout.write(idx === -1 ? '' : out.slice(0, idx));`,
+      );
+
+      await withFakeBinOnPath('git', missingSectionShim, async () => {
+        const scope = loadDiffScope(repo, base);
+        expect(scope.ok).toBe(false);
+        if (!scope.ok) {
+          expect(scope.error).toMatch(/missing a section/i);
+          expect(scope.error).toContain('src/b.ts');
+        }
+      });
+
+      // Unexpected extra section for src/ghost.ts
+      const extraSectionShim = unifiedDiffShim(
+        realGit,
+        `const out = execFileSync(realGit, args, { encoding: 'utf8' }); ` +
+          `const ghost = 'diff --git a/src/ghost.ts b/src/ghost.ts\\nnew file mode 100644\\n--- /dev/null\\n+++ b/src/ghost.ts\\n@@ -0,0 +1 @@\\n+ghost\\n'; ` +
+          `process.stdout.write(out + ghost);`,
+      );
+
+      await withFakeBinOnPath('git', extraSectionShim, async () => {
+        const scope = loadDiffScope(repo, base);
+        expect(scope.ok).toBe(false);
+        if (!scope.ok) {
+          expect(scope.error).toMatch(/unexpected section/i);
+          expect(scope.error).toContain('src/ghost.ts');
+        }
+      });
+    });
+  });
+
+  it('CONTRACT: returns a GATE ERROR naming the buffer limit when the unified diff exceeds MAX_GIT_BUFFER', async () => {
+    await withTempRepo(async (repo) => {
+      writeRepoFile(repo, 'big.txt', 'seed\n');
+      commitAll(repo, 'initial');
+      git(repo, ['checkout', '-q', '-b', 'feat']);
+      writeRepoFile(repo, 'big.txt', `${'x'.repeat(1023)}\n`.repeat(33 * 1024));
+
+      const scope = loadDiffScope(repo, resolveMainBase(repo));
+      expect(scope.ok).toBe(false);
+      if (!scope.ok) {
+        expect(scope.error).toMatch(/32 MiB/);
+        expect(scope.error).toMatch(/buffer limit/i);
+        expect(scope.error).not.toMatch(/failed to start/i);
       }
     });
   });
