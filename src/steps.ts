@@ -318,7 +318,7 @@ const COVERAGE_FAILURE_PATTERNS: readonly RegExp[] = [
   /\buncovered\s+count\s+for\b[^\n]*?\bexceeds\b[^\n]*?\bthreshold\b/i,
 ];
 
-function unquotedChainOperator(command: string): ';' | '||' | undefined {
+function unquotedChainOperator(command: string): ';' | '||' | 'newline' | undefined {
   let quote: "'" | '"' | undefined;
   for (let i = 0; i < command.length; i += 1) {
     const ch = command[i];
@@ -339,7 +339,7 @@ function unquotedChainOperator(command: string): ';' | '||' | undefined {
       continue;
     }
     if (ch === '\\' && i + 1 < command.length) {
-      i += 1;
+      i += command[i + 1] === '\r' && command[i + 2] === '\n' ? 2 : 1;
       continue;
     }
     if (ch === "'" || ch === '"') {
@@ -352,14 +352,18 @@ function unquotedChainOperator(command: string): ';' | '||' | undefined {
     if (ch === '|' && command[i + 1] === '|') {
       return '||';
     }
+    if (ch === '\n' || (ch === '\r' && command[i + 1] === '\n')) {
+      const nextIndex = ch === '\r' ? i + 2 : i + 1;
+      return /\S/.test(command.slice(nextIndex)) ? 'newline' : undefined;
+    }
   }
   return undefined;
 }
 
 /**
  * Flakes may excuse a run only when the runner exited 1 cleanly with no
- * coverage-threshold failure and no unquoted `;` / `||` command chain that
- * could fail independently of the parsed test failure.
+ * coverage-threshold failure and no unquoted `;`, `||`, or newline command
+ * chain that could fail independently of the parsed test failure.
  */
 function flakeExcusalBlocker(command: string, result: CommandResult, output: string): string | undefined {
   if (result.signal !== null) {

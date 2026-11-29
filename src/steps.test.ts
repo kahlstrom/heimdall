@@ -1931,6 +1931,89 @@ describe('billing', () => {
     }
   });
 
+  it('CONTRACT: refuses flake excusal and turns RED when tests command chains with newline outside quotes', async () => {
+    const flake = 'src/bill.test.ts > suite > times out talking to billing';
+    const chainedCommands = [
+      'vitest run\nnpm run other',
+      'vitest run\r\nnpm run other',
+      'vitest run\n   \nnpm run other',
+      'vitest run -t "a\\\\"\nnpm run other',
+      'vitest run -t a\\\\\nnpm run other',
+    ];
+    for (const command of chainedCommands) {
+      const step = await testsStep.run(
+        ctx({
+          config: cfg({
+            steps: { tests: { command } },
+            flakes: [flake],
+          }),
+          runCommand: async () =>
+            result({
+              exitCode: 1,
+              signal: null,
+              stdout: ` FAIL  ${flake}\n`,
+            }),
+        }),
+      );
+      expect(step.kind, command).toBe('fail');
+      if (step.kind === 'fail') {
+        expect(step.findings).toEqual([
+          {
+            step: 'tests',
+            file: 'src/bill.test.ts',
+            line: 0,
+            rule: 'tests',
+            message: 'suite > times out talking to billing',
+          },
+          {
+            step: 'tests',
+            file: 'tests',
+            line: 0,
+            rule: 'tests',
+            message: 'flakes not excused: tests command chains with "newline" outside quotes',
+          },
+        ]);
+      }
+    }
+  });
+
+  it('GUARD: excuses flake-only failures for trailing newlines, quoted newlines, backslash-continued lines, and && chains', async () => {
+    const flake = 'src/bill.test.ts > suite > times out talking to billing';
+    const allowedCommands = [
+      'vitest run\n',
+      'vitest run\r\n',
+      'vitest run\n   \t\r\n  ',
+      "vitest run -t 'line1\nline2'",
+      'vitest run -t "line1\nline2"',
+      'vitest run -t "line1\r\nline2"',
+      'vitest run \\\n--reporter verbose',
+      'vitest run \\\r\n--reporter verbose',
+      'npm run build && vitest run\n',
+      'npm run build && vitest run',
+    ];
+    for (const command of allowedCommands) {
+      const step = await testsStep.run(
+        ctx({
+          config: cfg({
+            steps: { tests: { command } },
+            flakes: [flake],
+          }),
+          runCommand: async () =>
+            result({
+              exitCode: 1,
+              signal: null,
+              stdout: ` FAIL  ${flake}\n`,
+            }),
+        }),
+      );
+      expect(step, command).toEqual({
+        kind: 'pass',
+        name: 'tests',
+        excused: [flake],
+      });
+    }
+  });
+
   it('GUARD: keeps real non-flake failures, error paths, and excused report format unchanged', async () => {
     const flake = 'src/bill.test.ts > suite > times out talking to billing';
     const real = await testsStep.run(

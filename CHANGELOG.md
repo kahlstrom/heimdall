@@ -75,11 +75,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`NO_SILENCING_FILE_EXT_RE`), continuing to honor `allowSilencing` globs.
 - Restrict `tests` flake excusal so a flake-listed failure can excuse only a
   clean exit-1 test failure with no signal, no coverage-threshold failure
-  message (Vitest/Jest), and no unquoted `;` or `||` shell command chain.
-  Otherwise flakes are ignored and the step fails RED, listing the failed
-  tests plus an extra `tests` finding explaining why excusal was refused.
-  `&&` chains, quoted `;` / `||`, real non-flake failures, error paths, and
-  the `excused` report format are unchanged.
+  message (Vitest/Jest), and no unquoted `;`, `||`, or newline (including
+  `\r\n`, excluding trailing whitespace-only newlines and backslash line
+  continuations) shell command chain. Otherwise flakes are ignored and the
+  step fails RED, listing the failed tests plus an extra `tests` finding
+  explaining why excusal was refused. `&&` chains, quoted `;` / `||` /
+  newlines, backslash-continued lines, real non-flake failures, error paths,
+  and the `excused` report format are unchanged.
 
 ## [0.4.1] - 2026-11-29
 

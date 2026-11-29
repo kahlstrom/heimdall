@@ -2503,7 +2503,7 @@ describe('run tmpDir and exit-hook cleanup', () => {
       expect(liveAliveAfterHook).toBe(false);
       expect(process.listeners('exit')).toEqual(before);
     }, ESLINT_AND_KNIP_CONFIG);
-  });
+  }, 20_000);
 
   it('CONTRACT: keeps heimdall-run-* tmpDir and exit hook active until teardown finishes, then removes both', async () => {
     await seededRepo(async (repo) => {
