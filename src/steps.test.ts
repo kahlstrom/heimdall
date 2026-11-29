@@ -1977,7 +1977,7 @@ describe('billing', () => {
     }
   });
 
-  it('GUARD: excuses flake-only failures for trailing newlines, quoted newlines, backslash-continued lines, and && chains', async () => {
+  it('GUARD: excuses flake-only failures for trailing newlines, quoted newlines, backslash-continued lines, && chains, and newlines continuing after && or |', async () => {
     const flake = 'src/bill.test.ts > suite > times out talking to billing';
     const allowedCommands = [
       'vitest run\n',
@@ -1990,6 +1990,11 @@ describe('billing', () => {
       'vitest run \\\r\n--reporter verbose',
       'npm run build && vitest run\n',
       'npm run build && vitest run',
+      'npm run build &&\nvitest run',
+      'npm run build &&  \t\r\n  vitest run',
+      'npm run build &&\n\nvitest run',
+      'npm run build |\nvitest run',
+      'npm run build | \r\n vitest run',
     ];
     for (const command of allowedCommands) {
       const step = await testsStep.run(
@@ -2011,6 +2016,30 @@ describe('billing', () => {
         name: 'tests',
         excused: [flake],
       });
+    }
+  });
+
+  it('GUARD: a newline after || still reports ||, and a real newline after a continued line still reports newline', async () => {
+    const flake = 'src/bill.test.ts > suite > times out talking to billing';
+    const cases: ReadonlyArray<readonly [string, string]> = [
+      ['npm run build ||\nvitest run', '||'],
+      ['npm run build ||  \r\n vitest run', '||'],
+      ['npm run build &&\nvitest run\nnpm run other', 'newline'],
+      ['npm run build |\nvitest run\nnpm run other', 'newline'],
+    ];
+    for (const [command, operator] of cases) {
+      const step = await testsStep.run(
+        ctx({
+          config: cfg({ steps: { tests: { command } }, flakes: [flake] }),
+          runCommand: async () => result({ exitCode: 1, signal: null, stdout: ` FAIL  ${flake}\n` }),
+        }),
+      );
+      expect(step.kind, command).toBe('fail');
+      if (step.kind === 'fail') {
+        expect(step.findings[1]?.message, command).toBe(
+          `flakes not excused: tests command chains with "${operator}" outside quotes`,
+        );
+      }
     }
   });
 

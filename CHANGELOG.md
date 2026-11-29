@@ -81,7 +81,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   step fails RED, listing the failed tests plus an extra `tests` finding
   explaining why excusal was refused. `&&` chains, quoted `;` / `||` /
   newlines, backslash-continued lines, real non-flake failures, error paths,
-  and the `excused` report format are unchanged.
+  and the `excused` report format are unchanged. A newline right after `&&` or
+  `|` continues the same command and is not a chain. The check is
+  conservative: newlines inside `$(...)` or heredocs are read as chain
+  separators, so such a command may refuse excusal and fail RED when it did
+  not need to.
 
 ## [0.4.1] - 2026-11-29
 

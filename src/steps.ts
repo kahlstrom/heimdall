@@ -354,6 +354,13 @@ function unquotedChainOperator(command: string): ';' | '||' | 'newline' | undefi
     }
     if (ch === '\n' || (ch === '\r' && command[i + 1] === '\n')) {
       const nextIndex = ch === '\r' ? i + 2 : i + 1;
+      // A newline right after `&&` or `|` (ignoring trailing whitespace) continues the
+      // same command line; `||` was already reported above.
+      const before = command.slice(0, i).trimEnd();
+      if (before.endsWith('&&') || before.endsWith('|')) {
+        i = nextIndex - 1;
+        continue;
+      }
       return /\S/.test(command.slice(nextIndex)) ? 'newline' : undefined;
     }
   }
