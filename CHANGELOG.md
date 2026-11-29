@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Materialize merge-base commits with a temporary index outside `.git`
+  (`git read-tree --no-sparse-checkout` + `git checkout-index -a -f --prefix`)
+  instead of `git archive | tar`, so `.gitattributes` `export-ignore` files
+  are preserved and `export-subst` placeholders such as `$Format:%H$` stay
+  literal while matching a plain checkout (contents, executable bits, and
+  symlinks) without touching the caller's index, working tree, or `.git`.
+  Submodule gitlinks (mode `160000`) appear as empty directories without
+  fetching, LFS smudge filters are skipped (`GIT_LFS_SKIP_SMUDGE=1` and empty
+  `filter.lfs.*` config), and `materializeCommit` returns
+  `Result<{ notes: readonly string[] }>` reporting unpopulated submodule and
+  `filter=lfs` paths at the merge-base.
 - Derive JS/TS comment ranges in `line-checks` from the TypeScript parser and
   scanner instead of per-line prefix heuristics so suppression directives
   (`eslint-disable`, `@ts-ignore`, `@ts-expect-error`, `@ts-nocheck`,

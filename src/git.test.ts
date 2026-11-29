@@ -1,3 +1,5 @@
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,7 +16,7 @@ import {
   runGit,
   splitNul,
 } from './git.js';
-import { withFakeBinOnPath } from '../test/helpers/gate-test.js';
+import { posixShellQuote, withFakeBinOnPath } from '../test/helpers/gate-test.js';
 import { addWorktree, commitAll, git, withTempRepo, writeRepoFile } from '../test/helpers/temp-repo.js';
 
 async function withArchiveDest(fn: (dest: string) => Promise<void>): Promise<void> {
@@ -445,91 +447,420 @@ describe('runGit', () => {
   });
 });
 
-function expectTarExtractFailed(archived: Awaited<ReturnType<typeof materializeCommit>>): asserts archived is { ok: false; error: string } {
-  expect(archived.ok).toBe(false);
-  if (!archived.ok) {
-    expect(archived.error).toMatch(/tar extract of .* failed:/);
-    expect(archived.error).toMatch(/tar boom/);
-    expect(archived.error).not.toMatch(/git archive/);
+function snapshotDir(root: string): ReadonlyArray<{ readonly rel: string; readonly sha256: string; readonly mtimeMs: number }> {
+  const entries: Array<{ readonly rel: string; readonly sha256: string; readonly mtimeMs: number }> = [];
+  const walk = (dir: string): void => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile()) {
+        const stat = fs.statSync(full);
+        const sha256 = createHash('sha256').update(fs.readFileSync(full)).digest('hex');
+        entries.push({ rel: path.relative(root, full), sha256, mtimeMs: stat.mtimeMs });
+      }
+    }
+  };
+  walk(root);
+  entries.sort((left, right) => left.rel.localeCompare(right.rel));
+  return entries;
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
   }
+}
+
+async function waitForCondition(predicate: () => boolean, timeoutMs = 2000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) {
+      return true;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return predicate();
+}
+
+function readPidFile(pidFile: string): number[] {
+  if (!fs.existsSync(pidFile)) {
+    return [];
+  }
+  return fs
+    .readFileSync(pidFile, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => Number(line.trim()))
+    .filter((pid) => Number.isInteger(pid) && pid > 0);
+}
+
+function slowGitShim(pidFile: string): string {
+  const tmpFile = posixShellQuote(`${pidFile}.tmp`);
+  const target = posixShellQuote(pidFile);
+  return [
+    '#!/bin/sh',
+    'sleep 30 &',
+    'child=$!',
+    `printf '%s\\n%s\\n' "$$" "$child" > ${tmpFile}`,
+    `mv ${tmpFile} ${target}`,
+    'wait "$child"',
+    '',
+  ].join('\n');
+}
+
+async function withCommittedRepo(
+  seed: (repo: string) => void,
+  fn: (repo: string, sha: string) => Promise<void>,
+): Promise<void> {
+  await withTempRepo(async (repo) => {
+    seed(repo);
+    commitAll(repo, 'seed');
+    const sha = git(repo, ['rev-parse', 'HEAD']).trim();
+    await fn(repo, sha);
+  });
+}
+
+async function withSlowGitRun(
+  fn: (params: {
+    readonly repo: string;
+    readonly sha: string;
+    readonly dest: string;
+    readonly pidFile: string;
+  }) => Promise<void>,
+): Promise<void> {
+  await withCommittedRepo(
+    (repo) => writeRepoFile(repo, 'README.md', 'base\n'),
+    async (repo, sha) => {
+      await withArchiveDest(async (parent) => {
+        const pidFile = path.join(parent, 'pids.txt');
+        const dest = path.join(parent, 'checkout');
+        await withFakeBinOnPath('git', slowGitShim(pidFile), () => fn({ repo, sha, dest, pidFile }));
+      });
+    },
+  );
+}
+
+async function assertSubmoduleMaterialize(
+  subPaths: readonly string[],
+  expectedNote: string,
+  gitmodules?: string,
+): Promise<void> {
+  await withTempRepo(async (repo) => {
+    writeRepoFile(repo, 'README.md', 'super\n');
+    const toAdd = ['README.md'];
+    if (gitmodules !== undefined) {
+      writeRepoFile(repo, '.gitmodules', gitmodules);
+      toAdd.push('.gitmodules');
+    }
+    git(repo, ['add', ...toAdd]);
+    for (let i = 0; i < subPaths.length; i += 1) {
+      const fakeOid = String(i + 1).repeat(40);
+      git(repo, ['update-index', '--add', '--cacheinfo', `160000,${fakeOid},${subPaths[i]}`]);
+    }
+    git(repo, ['-c', 'commit.gpgsign=false', 'commit', '-m', 'add gitlinks']);
+    const sha = git(repo, ['rev-parse', 'HEAD']).trim();
+
+    await withArchiveDest(async (dest) => {
+      const archived = await materializeCommit(repo, sha, dest);
+      expect(archived).toEqual({ ok: true, value: { notes: [expectedNote] } });
+      for (const subPath of subPaths) {
+        const subDir = path.join(dest, subPath);
+        expect(fs.statSync(subDir).isDirectory()).toBe(true);
+        expect(fs.readdirSync(subDir)).toEqual([]);
+      }
+    });
+  });
 }
 
 describe('materializeCommit', () => {
   it('extracts the commit without touching the working tree', async () => {
-    await withTempRepo(async (repo) => {
-      writeRepoFile(repo, 'src/a.ts', 'export const a = 1;\n');
-      commitAll(repo, 'base');
-      const sha = git(repo, ['rev-parse', 'HEAD']).trim();
-      writeRepoFile(repo, 'src/a.ts', 'export const a = 2;\n');
-      await withArchiveDest(async (dest) => {
-        const archived = await materializeCommit(repo, sha, dest);
-        expect(archived.ok).toBe(true);
-        expect(fs.readFileSync(path.join(dest, 'src/a.ts'), 'utf8')).toBe('export const a = 1;\n');
-        expect(fs.readFileSync(path.join(repo, 'src/a.ts'), 'utf8')).toBe('export const a = 2;\n');
-      });
-    });
+    await withCommittedRepo(
+      (repo) => writeRepoFile(repo, 'src/a.ts', 'export const a = 1;\n'),
+      async (repo, sha) => {
+        writeRepoFile(repo, 'src/a.ts', 'export const a = 2;\n');
+        await withArchiveDest(async (dest) => {
+          const archived = await materializeCommit(repo, sha, dest);
+          expect(archived.ok).toBe(true);
+          expect(fs.readFileSync(path.join(dest, 'src/a.ts'), 'utf8')).toBe('export const a = 1;\n');
+          expect(fs.readFileSync(path.join(repo, 'src/a.ts'), 'utf8')).toBe('export const a = 2;\n');
+        });
+      },
+    );
   });
 
   it('extracts a commit larger than the git spawnSync buffer', async () => {
-    await withTempRepo(async (repo) => {
-      const bytes = 33 * 1024 * 1024;
-      fs.writeFileSync(path.join(repo, 'big.bin'), Buffer.alloc(bytes));
-      commitAll(repo, 'big');
-      const sha = git(repo, ['rev-parse', 'HEAD']).trim();
-      await withArchiveDest(async (dest) => {
-        const archived = await materializeCommit(repo, sha, dest);
-        expect(archived.ok).toBe(true);
-        if (!archived.ok) {
-          return;
-        }
-        expect(fs.statSync(path.join(dest, 'big.bin')).size).toBe(bytes);
-      });
-    });
-  });
-
-  it('is an error with stderr when the sha cannot be archived', async () => {
-    await withTempRepo(async (repo) => {
-      writeRepoFile(repo, 'README.md', 'base\n');
-      commitAll(repo, 'initial');
-      await withArchiveDest(async (dest) => {
-        const archived = await materializeCommit(repo, 'not-a-sha', dest);
-        expect(archived.ok).toBe(false);
-        if (!archived.ok) {
-          expect(archived.error).toMatch(/git archive --format=tar not-a-sha failed:/);
-          expect(archived.error).toMatch(/fatal:|not a valid object|unknown revision|ambiguous argument/i);
-        }
-      });
-    });
-  });
-
-  it('is an error with stderr when tar extract fails', async () => {
-    await withTempRepo(async (repo) => {
-      writeRepoFile(repo, 'README.md', 'base\n');
-      commitAll(repo, 'initial');
-      const sha = git(repo, ['rev-parse', 'HEAD']).trim();
-      await withFakeBinOnPath('tar', '#!/bin/sh\ncat >/dev/null\necho "tar boom" >&2\nexit 1\n', async () => {
+    const bytes = 33 * 1024 * 1024;
+    await withCommittedRepo(
+      (repo) => fs.writeFileSync(path.join(repo, 'big.bin'), Buffer.alloc(bytes)),
+      async (repo, sha) => {
         await withArchiveDest(async (dest) => {
           const archived = await materializeCommit(repo, sha, dest);
-          expectTarExtractFailed(archived);
+          expect(archived.ok).toBe(true);
+          if (!archived.ok) {
+            return;
+          }
+          expect(fs.statSync(path.join(dest, 'big.bin')).size).toBe(bytes);
         });
+      },
+    );
+  });
+
+  it('is an error with stderr when the sha cannot be materialized', async () => {
+    await withCommittedRepo(
+      (repo) => writeRepoFile(repo, 'README.md', 'base\n'),
+      async (repo) => {
+        await withArchiveDest(async (dest) => {
+          const archived = await materializeCommit(repo, 'not-a-sha', dest);
+          expect(archived.ok).toBe(false);
+          if (!archived.ok) {
+            expect(archived.error).toMatch(/git read-tree --no-sparse-checkout not-a-sha failed:/);
+            expect(archived.error).toMatch(/fatal:|not a valid object|unknown revision|ambiguous argument/i);
+          }
+        });
+      },
+    );
+  });
+
+  it('is an error with stderr when checkout-index fails and cleans up the temp index', async () => {
+    await withCommittedRepo(
+      (repo) => writeRepoFile(repo, 'README.md', 'base\n'),
+      async (repo, sha) => {
+        const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+        const shim = [
+          '#!/bin/sh',
+          'for arg in "$@"; do',
+          '  if [ "$arg" = "checkout-index" ]; then',
+          '    echo "checkout boom" >&2',
+          '    exit 1',
+          '  fi',
+          'done',
+          `exec ${posixShellQuote(realGit)} "$@"`,
+          '',
+        ].join('\n');
+        await withFakeBinOnPath('git', shim, async () => {
+          await withArchiveDest(async (parent) => {
+            const dest = path.join(parent, 'checkout');
+            const archived = await materializeCommit(repo, sha, dest);
+            expect(archived.ok).toBe(false);
+            if (!archived.ok) {
+              expect(archived.error).toMatch(/git checkout-index .* failed:/);
+              expect(archived.error).toMatch(/checkout boom/);
+            }
+            expect(fs.readdirSync(parent)).toEqual(['checkout']);
+          });
+        });
+      },
+    );
+  });
+
+  it('CONTRACT: includes export-ignore files and keeps export-subst placeholders literal', async () => {
+    await withCommittedRepo(
+      (repo) => {
+        writeRepoFile(
+          repo,
+          '.gitattributes',
+          'ignored.txt export-ignore\nnested/ignored.ts export-ignore\nsubst.txt export-subst\n',
+        );
+        writeRepoFile(repo, 'ignored.txt', 'must be present\n');
+        writeRepoFile(repo, 'nested/ignored.ts', 'export const kept = true;\n');
+        writeRepoFile(repo, 'subst.txt', 'commit=$Format:%H$\n');
+      },
+      async (repo, sha) => {
+        await withArchiveDest(async (dest) => {
+          const archived = await materializeCommit(repo, sha, dest);
+          expect(archived.ok).toBe(true);
+          expect(fs.existsSync(path.join(dest, 'ignored.txt'))).toBe(true);
+          expect(fs.readFileSync(path.join(dest, 'ignored.txt'), 'utf8')).toBe('must be present\n');
+          expect(fs.readFileSync(path.join(dest, 'nested/ignored.ts'), 'utf8')).toBe('export const kept = true;\n');
+          expect(fs.readFileSync(path.join(dest, 'subst.txt'), 'utf8')).toBe('commit=$Format:%H$\n');
+        });
+      },
+    );
+  });
+
+  it('GUARD: preserves file contents, executable bits, and symlinks without writing caller index, worktree, or .git', async () => {
+    await withCommittedRepo(
+      (repo) => {
+        writeRepoFile(repo, 'src/file.txt', 'base content\n');
+        writeRepoFile(repo, 'bin/run.sh', '#!/bin/sh\necho ok\n');
+        fs.chmodSync(path.join(repo, 'bin/run.sh'), 0o755);
+        fs.symlinkSync('src/file.txt', path.join(repo, 'link.txt'));
+        fs.symlinkSync('missing-target', path.join(repo, 'dangling'));
+      },
+      async (repo, sha) => {
+        // Dirty both the caller's index and working tree after the merge-base commit.
+        writeRepoFile(repo, 'staged.txt', 'staged change\n');
+        git(repo, ['add', 'staged.txt']);
+        writeRepoFile(repo, 'src/file.txt', 'unstaged change\n');
+
+        const stagedBefore = git(repo, ['diff', '--cached', '--name-status']);
+        const gitDirBefore = snapshotDir(path.join(repo, '.git'));
+
+        await withArchiveDest(async (parent) => {
+          const dest = path.join(parent, 'checkout');
+          const archived = await materializeCommit(repo, sha, dest);
+          expect(archived.ok).toBe(true);
+          expect(fs.readFileSync(path.join(dest, 'src/file.txt'), 'utf8')).toBe('base content\n');
+          expect(fs.statSync(path.join(dest, 'src/file.txt')).mode & 0o111).toBe(0);
+          expect(fs.readFileSync(path.join(dest, 'bin/run.sh'), 'utf8')).toBe('#!/bin/sh\necho ok\n');
+          expect(fs.statSync(path.join(dest, 'bin/run.sh')).mode & 0o111).not.toBe(0);
+          expect(fs.lstatSync(path.join(dest, 'link.txt')).isSymbolicLink()).toBe(true);
+          expect(fs.readlinkSync(path.join(dest, 'link.txt'))).toBe('src/file.txt');
+          expect(fs.lstatSync(path.join(dest, 'dangling')).isSymbolicLink()).toBe(true);
+          expect(fs.readlinkSync(path.join(dest, 'dangling'))).toBe('missing-target');
+          expect(fs.existsSync(path.join(dest, 'staged.txt'))).toBe(false);
+          expect(fs.readdirSync(parent)).toEqual(['checkout']);
+        });
+
+        expect(git(repo, ['diff', '--cached', '--name-status'])).toBe(stagedBefore);
+        expect(fs.readFileSync(path.join(repo, 'src/file.txt'), 'utf8')).toBe('unstaged change\n');
+        expect(fs.readFileSync(path.join(repo, 'staged.txt'), 'utf8')).toBe('staged change\n');
+        expect(snapshotDir(path.join(repo, '.git'))).toEqual(gitDirBefore);
+      },
+    );
+  });
+
+  it('GUARD: stops every child and returns the same error message on abort', async () => {
+    await withSlowGitRun(async ({ repo, sha, dest, pidFile }) => {
+      const preAborted = new AbortController();
+      preAborted.abort();
+      const immediate = await materializeCommit(repo, sha, dest, { abortSignal: preAborted.signal });
+      expect(immediate).toEqual({ ok: false, error: `git archive ${sha} interrupted` });
+
+      const controller = new AbortController();
+      const started = Date.now();
+      const pending = materializeCommit(repo, sha, dest, {
+        abortSignal: controller.signal,
+        timeoutMs: 10_000,
+      });
+      const spawned = await waitForCondition(() => readPidFile(pidFile).length >= 2, 3000);
+      expect(spawned).toBe(true);
+      const pids = readPidFile(pidFile);
+      controller.abort();
+      const result = await pending;
+      expect(Date.now() - started).toBeLessThan(5000);
+      expect(result).toEqual({ ok: false, error: `git archive ${sha} interrupted` });
+      const allDead = await waitForCondition(() => pids.every((pid) => !isPidAlive(pid)), 3000);
+      expect(allDead).toBe(true);
+    });
+  });
+
+  it('GUARD: stops every child and returns the same error message on timeout', async () => {
+    await withSlowGitRun(async ({ repo, sha, dest, pidFile }) => {
+      const started = Date.now();
+      const pending = materializeCommit(repo, sha, dest, { timeoutMs: 1000 });
+      const spawned = await waitForCondition(() => readPidFile(pidFile).length >= 2, 1500);
+      const result = await pending;
+      expect(spawned).toBe(true);
+      expect(Date.now() - started).toBeLessThan(5000);
+      expect(result).toEqual({ ok: false, error: 'git archive | tar timed out after 1000ms' });
+      const pids = readPidFile(pidFile);
+      expect(pids.length).toBeGreaterThanOrEqual(2);
+      const allDead = await waitForCondition(() => pids.every((pid) => !isPidAlive(pid)), 3000);
+      expect(allDead).toBe(true);
+    });
+  });
+
+  it('CONTRACT: materializes submodule gitlinks as empty directories and reports first five in notes without fetching', async () => {
+    await assertSubmoduleMaterialize(
+      ['subs/s1', 'subs/s2', 'subs/s3', 'subs/s4', 'subs/s5', 'subs/s6'],
+      '6 submodule path(s) not populated: subs/s1, subs/s2, subs/s3, subs/s4, subs/s5 (+1 more)',
+      '[submodule "subs/s1"]\n\tpath = subs/s1\n\turl = https://example.invalid/never-fetch.git\n',
+    );
+    await assertSubmoduleMaterialize(['vendor/lib'], '1 submodule path(s) not populated: vendor/lib');
+  });
+
+  it('CONTRACT: never runs LFS smudge, sets GIT_LFS_SKIP_SMUDGE=1, and reports merge-base filter=lfs paths in notes', async () => {
+    await withTempRepo(async (repo) => {
+      const pointer = 'version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 10\n';
+      writeRepoFile(repo, '.gitattributes', 'assets/*.bin filter=lfs diff=lfs merge=lfs -text\n');
+      writeRepoFile(repo, 'src/plain.ts', 'export const n = 1;\n');
+      const lfsFiles = [
+        'assets/f1.bin',
+        'assets/f2.bin',
+        'assets/f3.bin',
+        'assets/f4.bin',
+        'assets/f5.bin',
+        'assets/f6.bin',
+      ];
+      for (const file of lfsFiles) {
+        writeRepoFile(repo, file, pointer);
+      }
+      git(repo, [
+        '-c',
+        'filter.lfs.clean=',
+        '-c',
+        'filter.lfs.smudge=',
+        '-c',
+        'filter.lfs.process=',
+        '-c',
+        'filter.lfs.required=false',
+        'add',
+        '-A',
+      ]);
+      git(repo, ['-c', 'commit.gpgsign=false', 'commit', '-m', 'add lfs pointers']);
+      const sha = git(repo, ['rev-parse', 'HEAD']).trim();
+
+      await withArchiveDest(async (parent) => {
+        const smudgeMarker = path.join(parent, 'smudge-ran');
+        const envLog = path.join(parent, 'env-log.txt');
+        const dest = path.join(parent, 'checkout');
+        const failCmd = `sh -c ${posixShellQuote(`touch ${posixShellQuote(smudgeMarker)}; exit 99`)}`;
+        git(repo, ['config', 'filter.lfs.smudge', failCmd]);
+        git(repo, ['config', 'filter.lfs.process', failCmd]);
+        git(repo, ['config', 'filter.lfs.required', 'true']);
+
+        const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+        const spyShim = [
+          '#!/bin/sh',
+          `printf '%s\\t%s\\n' "$GIT_LFS_SKIP_SMUDGE" "$GIT_INDEX_FILE" >> ${posixShellQuote(envLog)}`,
+          `exec ${posixShellQuote(realGit)} "$@"`,
+          '',
+        ].join('\n');
+
+        const expectedNote =
+          '6 LFS path(s) not smudged: assets/f1.bin, assets/f2.bin, assets/f3.bin, assets/f4.bin, assets/f5.bin (+1 more)';
+
+        await withFakeBinOnPath('git', spyShim, async () => {
+          const archived = await materializeCommit(repo, sha, dest);
+          expect(archived).toEqual({ ok: true, value: { notes: [expectedNote] } });
+        });
+
+        expect(fs.existsSync(smudgeMarker)).toBe(false);
+        expect(fs.readFileSync(path.join(dest, 'assets/f1.bin'), 'utf8')).toBe(pointer);
+        expect(fs.readFileSync(path.join(dest, 'src/plain.ts'), 'utf8')).toBe('export const n = 1;\n');
+        const envRows = fs
+          .readFileSync(envLog, 'utf8')
+          .split('\n')
+          .filter((line) => line.length > 0)
+          .map((line) => line.split('\t'));
+        expect(envRows.length).toBeGreaterThan(0);
+        for (const [skipSmudge, indexFile] of envRows) {
+          expect(skipSmudge).toBe('1');
+          expect(indexFile).toBeDefined();
+          expect(path.dirname(indexFile ?? '')).toBe(path.resolve(parent));
+        }
+
+        // Removing filter=lfs in the live working tree still reports LFS paths from `sha`.
+        writeRepoFile(repo, '.gitattributes', '# cleared in live worktree\n');
+        const cleared = await materializeCommit(repo, sha, path.join(parent, 'checkout-cleared-wt'));
+        expect(cleared).toEqual({ ok: true, value: { notes: [expectedNote] } });
       });
     });
   });
 
-  it('errors on tar without hanging when tar exits before reading the archive', async () => {
-    await withTempRepo(async (repo) => {
-      fs.writeFileSync(path.join(repo, 'blob.bin'), Buffer.alloc(128 * 1024));
-      commitAll(repo, 'blob');
-      const sha = git(repo, ['rev-parse', 'HEAD']).trim();
-      await withFakeBinOnPath('tar', '#!/bin/sh\necho "tar boom" >&2\nexit 1\n', async () => {
+  it('CONTRACT: returns ok({ notes: [] }) for a commit without submodules or LFS paths', async () => {
+    await withCommittedRepo(
+      (repo) => writeRepoFile(repo, 'src/index.ts', 'export const ok = true;\n'),
+      async (repo, sha) => {
         await withArchiveDest(async (dest) => {
-          const started = Date.now();
-          const archived = await materializeCommit(repo, sha, dest, { timeoutMs: 2000 });
-          expect(Date.now() - started).toBeLessThan(1500);
-          expectTarExtractFailed(archived);
-          expect(archived.error).not.toMatch(/timed out/);
+          expect(await materializeCommit(repo, sha, dest)).toEqual({ ok: true, value: { notes: [] } });
         });
-      });
-    });
+      },
+    );
   });
 });

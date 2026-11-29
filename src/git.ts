@@ -4,9 +4,9 @@
  * a shell) so paths with spaces or unusual characters are not quoted.
  */
 import { spawn, spawnSync, type ChildProcess, type SpawnSyncReturns } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { pipeline } from 'node:stream/promises';
 import { terminateChild } from './command.js';
 import { DEFAULT_STEP_TIMEOUT_MS, err, errorMessage, ok, type Result } from './types.js';
 
@@ -323,12 +323,28 @@ export function unifiedDiffForPath(
   );
 }
 
-function attachStderr(child: ChildProcess): () => string {
+const MATERIALIZE_GIT_CONFIG = [
+  ...GIT_ISOLATION,
+  '-c',
+  'core.fsmonitor=false',
+  '-c',
+  'submodule.recurse=false',
+  '-c',
+  'filter.lfs.smudge=',
+  '-c',
+  'filter.lfs.process=',
+  '-c',
+  'filter.lfs.required=false',
+] as const;
+
+const MAX_NOTE_PATHS = 5;
+
+function collectPipe(stream: NodeJS.ReadableStream | null): () => string {
   const chunks: Buffer[] = [];
-  child.stderr?.on('data', (chunk: Buffer | string) => {
+  stream?.on('data', (chunk: Buffer | string) => {
     chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
   });
-  return () => Buffer.concat(chunks).toString('utf8').trim();
+  return () => Buffer.concat(chunks).toString('utf8');
 }
 
 function waitForChild(child: ChildProcess): Promise<{
@@ -348,12 +364,8 @@ function waitForChild(child: ChildProcess): Promise<{
 
 function ignorePipeErrors(stream: NodeJS.ReadableStream | NodeJS.WritableStream | null): void {
   stream?.on('error', () => {
-    // EPIPE when the other side of git archive | tar exits first.
+    // EPIPE when the child exits before draining stdin.
   });
-}
-
-function isChildRunning(child: ChildProcess): boolean {
-  return child.exitCode === null && child.signalCode === null;
 }
 
 type MaterializeCommitOptions = {
@@ -361,20 +373,195 @@ type MaterializeCommitOptions = {
   readonly timeoutMs?: number;
 };
 
+type MaterializeResult = {
+  readonly notes: readonly string[];
+};
+
+type BoundedGitRunner = {
+  run(
+    args: readonly string[],
+    options?: { readonly captureStdout?: boolean; readonly stdin?: string },
+  ): Promise<Result<string>>;
+  dispose(): void;
+};
+
+function createBoundedGitRunner(
+  cwd: string,
+  sha: string,
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+  abortSignal: AbortSignal | undefined,
+): BoundedGitRunner {
+  let activeChild: ChildProcess | undefined;
+  let timedOut = false;
+
+  const stopActive = (): void => {
+    if (activeChild === undefined) {
+      return;
+    }
+    activeChild.stdin?.destroy();
+    activeChild.stdout?.destroy();
+    terminateChild(activeChild);
+  };
+
+  abortSignal?.addEventListener('abort', stopActive);
+  const timeoutTimer = setTimeout(() => {
+    timedOut = true;
+    stopActive();
+  }, timeoutMs);
+
+  const interruptedOrTimedOut = (): string | undefined => {
+    // Keep existing abort and timeout error wording.
+    if (abortSignal?.aborted) {
+      return `git archive ${sha} interrupted`;
+    }
+    if (timedOut) {
+      return `git archive | tar timed out after ${timeoutMs}ms`;
+    }
+    return undefined;
+  };
+
+  const run: BoundedGitRunner['run'] = async (args, options = {}) => {
+    const stoppedBefore = interruptedOrTimedOut();
+    if (stoppedBefore !== undefined) {
+      return err(stoppedBefore);
+    }
+
+    let child: ChildProcess;
+    try {
+      child = spawn('git', [...MATERIALIZE_GIT_CONFIG, ...args], {
+        cwd,
+        env,
+        detached: true,
+        stdio: [
+          options.stdin !== undefined ? 'pipe' : 'ignore',
+          options.captureStdout ? 'pipe' : 'ignore',
+          'pipe',
+        ],
+      });
+    } catch (cause) {
+      return err(spawnStartError('git', args, cause instanceof Error ? cause : new Error(String(cause))));
+    }
+
+    activeChild = child;
+    const readStdout = options.captureStdout ? collectPipe(child.stdout) : () => '';
+    const readStderr = collectPipe(child.stderr);
+    const closed = waitForChild(child);
+
+    if (options.stdin !== undefined) {
+      if (child.stdin === null) {
+        terminateChild(child);
+        await closed;
+        activeChild = undefined;
+        return err(`stdin pipe was not created for git ${args.join(' ')}`);
+      }
+      ignorePipeErrors(child.stdin);
+      child.stdin.end(options.stdin);
+    }
+
+    if (interruptedOrTimedOut() !== undefined) {
+      stopActive();
+    }
+
+    const result = await closed;
+    activeChild = undefined;
+
+    const stoppedAfter = interruptedOrTimedOut();
+    if (stoppedAfter !== undefined) {
+      return err(stoppedAfter);
+    }
+    if (result.error) {
+      return err(spawnStartError('git', args, result.error));
+    }
+    if (result.status !== 0) {
+      return err(spawnExitError(`git ${args.join(' ')}`, result.status, readStderr().trim()));
+    }
+    return ok(readStdout());
+  };
+
+  return {
+    run,
+    dispose: () => {
+      clearTimeout(timeoutTimer);
+      abortSignal?.removeEventListener('abort', stopActive);
+    },
+  };
+}
+
+function parseLsTreeZ(raw: string): {
+  readonly submodulePaths: string[];
+  readonly filePaths: string[];
+} {
+  const submodulePaths: string[] = [];
+  const filePaths: string[] = [];
+  for (const record of splitNul(raw)) {
+    const tab = record.indexOf('\t');
+    if (tab === -1) {
+      continue;
+    }
+    const modeEnd = record.indexOf(' ');
+    if (modeEnd === -1 || modeEnd > tab) {
+      continue;
+    }
+    const mode = record.slice(0, modeEnd);
+    const entryPath = record.slice(tab + 1);
+    if (entryPath === '') {
+      continue;
+    }
+    if (mode === '160000') {
+      submodulePaths.push(entryPath);
+    } else if (mode === '100644' || mode === '100755') {
+      filePaths.push(entryPath);
+    }
+  }
+  submodulePaths.sort();
+  filePaths.sort();
+  return { submodulePaths, filePaths };
+}
+
+function parseCheckAttrLfsZ(raw: string): string[] {
+  const fields = splitNul(raw);
+  const lfsPaths: string[] = [];
+  for (let index = 0; index + 2 < fields.length; index += 3) {
+    const filePath = fields[index];
+    const attr = fields[index + 1];
+    const value = fields[index + 2];
+    if (filePath !== undefined && filePath !== '' && attr === 'filter' && value === 'lfs') {
+      lfsPaths.push(filePath);
+    }
+  }
+  lfsPaths.sort();
+  return lfsPaths;
+}
+
+function formatUnpopulatedNote(paths: readonly string[], label: string): string | undefined {
+  if (paths.length === 0) {
+    return undefined;
+  }
+  const sample = paths.slice(0, MAX_NOTE_PATHS).join(', ');
+  const overflow = paths.length > MAX_NOTE_PATHS ? ` (+${paths.length - MAX_NOTE_PATHS} more)` : '';
+  return `${paths.length} ${label}: ${sample}${overflow}`;
+}
+
 /**
- * Materialize `sha` into `dest` by streaming `git archive` into `tar -x`.
- * The archive never sits in one Node buffer, so a tree larger than
- * MAX_GIT_BUFFER is still extractable. The caller's working tree is untouched.
+ * Materialize `sha` into `dest` using a temporary index outside the repo's
+ * `.git` (`git read-tree` + `git checkout-index --prefix=<dest>/`). Unlike
+ * `git archive`, this ignores `export-ignore` and `export-subst` attributes so
+ * the copy matches a plain checkout of `sha` without touching the caller's
+ * index, working tree, or `.git`.
  *
- * If tar exits before draining the archive, git is stopped so it cannot block
- * forever on a full pipe. The stream is also bounded by timeoutMs.
+ * Submodule gitlinks (mode 160000) appear as empty directories without
+ * fetching; LFS smudge filters are disabled (`GIT_LFS_SKIP_SMUDGE=1` plus
+ * empty `filter.lfs.*` config). Submodule and `filter=lfs` paths at `sha` are
+ * returned in `notes`. All child processes share one `timeoutMs` budget and
+ * `abortSignal`.
  */
 export async function materializeCommit(
   cwd: string,
   sha: string,
   dest: string,
   options: MaterializeCommitOptions = {},
-): Promise<Result<void>> {
+): Promise<Result<MaterializeResult>> {
   const abortSignal = options.abortSignal;
   const timeoutMs = options.timeoutMs ?? DEFAULT_STEP_TIMEOUT_MS;
   try {
@@ -386,92 +573,64 @@ export async function materializeCommit(
     return err(`git archive ${sha} interrupted`);
   }
 
-  const archiveArgs = ['archive', '--format=tar', sha];
-  const tarArgs = ['-xf', '-', '-C', dest];
-  let git: ChildProcess;
-  try {
-    git = spawn('git', [...GIT_ISOLATION, ...archiveArgs], {
-      cwd,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-  } catch (cause) {
-    return err(spawnStartError('git', archiveArgs, cause instanceof Error ? cause : new Error(String(cause))));
-  }
-
-  let tar: ChildProcess;
-  try {
-    tar = spawn('tar', tarArgs, {
-      stdio: ['pipe', 'ignore', 'pipe'],
-    });
-  } catch (cause) {
-    terminateChild(git);
-    const started = cause instanceof Error ? cause : new Error(String(cause));
-    return err(spawnStartError('tar', tarArgs, started));
-  }
-
-  if (git.stdout === null || tar.stdin === null) {
-    terminateChild(git);
-    terminateChild(tar);
-    return err('stdio pipes were not created for git archive | tar');
-  }
-  ignorePipeErrors(git.stdout);
-  ignorePipeErrors(tar.stdin);
-
-  const gitStderr = attachStderr(git);
-  const tarStderr = attachStderr(tar);
-
-  const stopArchive = (): void => {
-    git.stdout?.destroy();
-    tar.stdin?.destroy();
-    terminateChild(git);
-    terminateChild(tar);
+  const resolvedDest = path.resolve(dest);
+  const prefix = resolvedDest.endsWith(path.sep) ? resolvedDest : `${resolvedDest}${path.sep}`;
+  const tempIndex = path.join(
+    path.dirname(resolvedDest),
+    `.heimdall-index-${path.basename(resolvedDest)}-${process.pid}-${randomBytes(6).toString('hex')}`,
+  );
+  const gitEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    GIT_INDEX_FILE: tempIndex,
+    GIT_LFS_SKIP_SMUDGE: '1',
   };
 
-  abortSignal?.addEventListener('abort', stopArchive);
-  let timedOut = false;
-  const timeoutTimer = setTimeout(() => {
-    timedOut = true;
-    stopArchive();
-  }, timeoutMs);
-
-  const gitClosed = waitForChild(git);
-  const tarClosed = waitForChild(tar);
-  // Node, not tar, reads git.stdout. If tar stops early the pipe pauses and
-  // git archive blocks once the OS buffer fills unless we stop git here.
-  tar.once('close', (status) => {
-    if (status !== 0 && isChildRunning(git)) {
-      git.stdout?.destroy();
-      terminateChild(git);
-    }
-  });
-
+  const runner = createBoundedGitRunner(cwd, sha, gitEnv, timeoutMs, abortSignal);
   try {
-    await pipeline(git.stdout, tar.stdin).catch(() => {
-      // Premature tar close is reported from the child exit statuses below.
+    const readTree = await runner.run(['read-tree', '--no-sparse-checkout', sha]);
+    if (!readTree.ok) {
+      return readTree;
+    }
+
+    const checkout = await runner.run(['checkout-index', '-a', '-f', `--prefix=${prefix}`]);
+    if (!checkout.ok) {
+      return checkout;
+    }
+
+    const listed = await runner.run(['ls-tree', '-r', '--full-tree', '-z', sha], {
+      captureStdout: true,
     });
-    const [gitClose, tarClose] = await Promise.all([gitClosed, tarClosed]);
-    if (abortSignal?.aborted) {
-      return err(`git archive ${sha} interrupted`);
+    if (!listed.ok) {
+      return listed;
     }
-    if (timedOut) {
-      return err(`git archive | tar timed out after ${timeoutMs}ms`);
+
+    const { submodulePaths, filePaths } = parseLsTreeZ(listed.value);
+    let lfsPaths: string[] = [];
+    if (filePaths.length > 0) {
+      const attrs = await runner.run(['check-attr', '--cached', '--stdin', '-z', 'filter'], {
+        captureStdout: true,
+        stdin: `${filePaths.join('\0')}\0`,
+      });
+      if (!attrs.ok) {
+        return attrs;
+      }
+      lfsPaths = parseCheckAttrLfsZ(attrs.value);
     }
-    if (tarClose.error) {
-      return err(spawnStartError('tar', tarArgs, tarClose.error));
+
+    const notes: string[] = [];
+    const submoduleNote = formatUnpopulatedNote(submodulePaths, 'submodule path(s) not populated');
+    if (submoduleNote !== undefined) {
+      notes.push(submoduleNote);
     }
-    if (tarClose.status !== 0) {
-      return err(spawnExitError(`tar extract of ${sha}`, tarClose.status, tarStderr()));
+    const lfsNote = formatUnpopulatedNote(lfsPaths, 'LFS path(s) not smudged');
+    if (lfsNote !== undefined) {
+      notes.push(lfsNote);
     }
-    if (gitClose.error) {
-      return err(spawnStartError('git', archiveArgs, gitClose.error));
-    }
-    if (gitClose.status !== 0) {
-      return err(spawnExitError(`git ${archiveArgs.join(' ')}`, gitClose.status, gitStderr()));
-    }
-    return ok(undefined);
+    return ok({ notes });
   } finally {
-    clearTimeout(timeoutTimer);
-    abortSignal?.removeEventListener('abort', stopArchive);
+    runner.dispose();
+    fs.rmSync(tempIndex, { force: true });
+    fs.rmSync(`${tempIndex}.lock`, { force: true });
   }
 }
 
