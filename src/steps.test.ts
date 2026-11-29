@@ -19,8 +19,8 @@ import {
 } from './steps.js';
 import { loadDiffScope, relativizeFindingPaths } from './diff.js';
 import { resolveBaseRef } from './git.js';
-import { formatFinding } from './report.js';
-import { err, ok, type DiffScope, type Finding, type GateConfig, type Result } from './types.js';
+import { formatFinding, formatReport } from './report.js';
+import { EXIT_GREEN, err, ok, type DiffScope, type Finding, type GateConfig, type Result } from './types.js';
 import { commandResult as result, parseTestConfig as cfg } from '../test/helpers/gate-test.js';
 import { commitAll, git, withTempRepo, writeRepoFile } from '../test/helpers/temp-repo.js';
 
@@ -1611,6 +1611,365 @@ describe('billing', () => {
     expect(testsStep.isEnabled(cfg({ steps: { 'line-checks': true, tests: { enabled: false, command: 't' } } }))).toBe(
       false,
     );
+  });
+
+  it('GUARD: excuses flake-only failures on exit 1 with no signal, no coverage failure, and an unchained command', async () => {
+    const flake = 'src/bill.test.ts > suite > times out talking to billing';
+    const step = await testsStep.run(
+      ctx({
+        config: cfg({
+          steps: { tests: { command: 'npx vitest run' } },
+          flakes: [flake],
+        }),
+        runCommand: async () =>
+          result({
+            exitCode: 1,
+            signal: null,
+            stdout: ` FAIL  ${flake}\n`,
+          }),
+      }),
+    );
+    expect(step).toEqual({
+      kind: 'pass',
+      name: 'tests',
+      excused: [flake],
+    });
+  });
+
+  it('GUARD: excuses flake-only failures for && chains and quoted ; or ||', async () => {
+    const flake = 'src/bill.test.ts > suite > times out talking to billing';
+    const allowedCommands = [
+      'npm run build && npx vitest run',
+      "npx vitest run -t 'a; b || c'",
+      'npx vitest run -t "a; b || c"',
+      'npx vitest run -t "a \\" ; b"',
+      'npx vitest run -t a\\;b',
+      'npx vitest run -t a\\|\\|b',
+    ];
+    for (const command of allowedCommands) {
+      const step = await testsStep.run(
+        ctx({
+          config: cfg({
+            steps: { tests: { command } },
+            flakes: [flake],
+          }),
+          runCommand: async () =>
+            result({
+              exitCode: 1,
+              signal: null,
+              stdout: ` FAIL  ${flake}\n`,
+            }),
+        }),
+      );
+      expect(step, command).toEqual({
+        kind: 'pass',
+        name: 'tests',
+        excused: [flake],
+      });
+    }
+  });
+
+  it('CONTRACT: refuses flake excusal and turns RED on exit 137, listing failed tests plus an exit finding', async () => {
+    const flakeA = 'src/bill.test.ts > suite > times out talking to billing';
+    const flakeB = 'src/pay.test.ts > suite > retries payment';
+    const step = await testsStep.run(
+      ctx({
+        config: cfg({
+          steps: { tests: { command: 'npx vitest run' } },
+          flakes: [flakeA, flakeB],
+        }),
+        runCommand: async () =>
+          result({
+            exitCode: 137,
+            signal: null,
+            stdout: ` FAIL  ${flakeA}\n FAIL  ${flakeB}\n`,
+          }),
+      }),
+    );
+    expect(step.kind).toBe('fail');
+    if (step.kind === 'fail') {
+      expect(step.findings).toHaveLength(3);
+      expect(step.findings.slice(0, 2)).toEqual([
+        { step: 'tests', file: 'src/bill.test.ts', line: 0, rule: 'tests', message: 'suite > times out talking to billing' },
+        { step: 'tests', file: 'src/pay.test.ts', line: 0, rule: 'tests', message: 'suite > retries payment' },
+      ]);
+      expect(step.findings[2]?.step).toBe('tests');
+      expect(step.findings[2]?.rule).toBe('tests');
+      expect(step.findings[2]?.message).toMatch(/137/);
+    }
+  });
+
+  it('CONTRACT: refuses flake excusal and turns RED on exit 2, listing failed tests plus an exit finding', async () => {
+    const flake = 'src/bill.test.ts > suite > times out talking to billing';
+    const step = await testsStep.run(
+      ctx({
+        config: cfg({
+          steps: { tests: { command: 'npx vitest run' } },
+          flakes: [flake],
+        }),
+        runCommand: async () =>
+          result({
+            exitCode: 2,
+            signal: null,
+            stdout: ` FAIL  ${flake}\n`,
+          }),
+      }),
+    );
+    expect(step.kind).toBe('fail');
+    if (step.kind === 'fail') {
+      expect(step.findings).toHaveLength(2);
+      expect(step.findings[0]).toEqual({
+        step: 'tests',
+        file: 'src/bill.test.ts',
+        line: 0,
+        rule: 'tests',
+        message: 'suite > times out talking to billing',
+      });
+      expect(step.findings[1]?.step).toBe('tests');
+      expect(step.findings[1]?.rule).toBe('tests');
+      expect(step.findings[1]?.message).toMatch(/2/);
+    }
+  });
+
+  it('GUARD: keeps crash and signal exits (134, 139, null/signal) as unexcused GATE ERRORs even on flake-only output', async () => {
+    const flake = 'src/bill.test.ts > suite > times out talking to billing';
+    const stdout = ` FAIL  ${flake}\n`;
+    const cases = [
+      { res: result({ exitCode: 134, signal: null, stdout }), pattern: /134|SIGABRT/ },
+      { res: result({ exitCode: 139, signal: null, stdout }), pattern: /139|SIGSEGV/ },
+      { res: result({ exitCode: null, signal: 'SIGKILL', stdout }), pattern: /SIGKILL/ },
+      { res: result({ exitCode: null, signal: null, stdout }), pattern: /null/ },
+    ];
+    for (const { res, pattern } of cases) {
+      const step = await testsStep.run(
+        ctx({
+          config: cfg({
+            steps: { tests: { command: 'npx vitest run' } },
+            flakes: [flake],
+          }),
+          runCommand: async () => res,
+        }),
+      );
+      expect(step.kind).toBe('error');
+      if (step.kind === 'error') {
+        expect(step.reason).toMatch(pattern);
+      }
+    }
+  });
+
+  it('CONTRACT: refuses flake excusal and turns RED when output reports a Vitest coverage-threshold failure', async () => {
+    const flake = 'src/bill.test.ts > suite > times out talking to billing';
+    const messages = [
+      'ERROR: Coverage for lines (50%) does not meet global threshold (80%)\n',
+      '\x1b[31mERROR: Coverage for branches (40%) does not meet "src/**" threshold (80%)\x1b[39m\n',
+      'statements (70%) does not meet minimum threshold (80%)\n',
+    ];
+    for (const stderr of messages) {
+      const step = await testsStep.run(
+        ctx({
+          config: cfg({
+            steps: { tests: { command: 'npx vitest run --coverage' } },
+            flakes: [flake],
+          }),
+          runCommand: async () =>
+            result({
+              exitCode: 1,
+              signal: null,
+              stdout: ` FAIL  ${flake}\n`,
+              stderr,
+            }),
+        }),
+      );
+      expect(step.kind, stderr).toBe('fail');
+      if (step.kind === 'fail') {
+        expect(step.findings).toHaveLength(2);
+        expect(step.findings[0]).toEqual({
+          step: 'tests',
+          file: 'src/bill.test.ts',
+          line: 0,
+          rule: 'tests',
+          message: 'suite > times out talking to billing',
+        });
+        expect(step.findings[1]?.step).toBe('tests');
+        expect(step.findings[1]?.rule).toBe('tests');
+        expect(step.findings[1]?.message).toMatch(/coverage/i);
+      }
+    }
+  });
+
+  it('CONTRACT: refuses flake excusal and turns RED when output reports a Jest coverage-threshold failure', async () => {
+    const flake = 'src/bill.test.ts > suite > times out talking to billing';
+    const stdout = JSON.stringify({
+      success: false,
+      numFailedTests: 1,
+      testResults: [
+        {
+          name: '/repo/src/bill.test.ts',
+          status: 'failed',
+          message: '',
+          assertionResults: [
+            {
+              ancestorTitles: ['suite'],
+              title: 'times out talking to billing',
+              status: 'failed',
+            },
+          ],
+        },
+      ],
+    });
+    const step = await testsStep.run(
+      ctx({
+        config: cfg({
+          steps: { tests: { command: 'npx jest --coverage --json' } },
+          flakes: [flake],
+        }),
+        runCommand: async () =>
+          result({
+            exitCode: 1,
+            signal: null,
+            stdout,
+            stderr: 'Jest: "global" coverage threshold for statements (80%) not met: 40%\n',
+          }),
+      }),
+    );
+    expect(step.kind).toBe('fail');
+    if (step.kind === 'fail') {
+      expect(step.findings).toHaveLength(2);
+      expect(step.findings[0]).toEqual({
+        step: 'tests',
+        file: '/repo/src/bill.test.ts',
+        line: 0,
+        rule: 'tests',
+        message: 'suite > times out talking to billing',
+      });
+      expect(step.findings[1]?.step).toBe('tests');
+      expect(step.findings[1]?.rule).toBe('tests');
+      expect(step.findings[1]?.message).toMatch(/coverage/i);
+    }
+  });
+
+  it('CONTRACT: refuses flake excusal and turns RED when tests command chains with ; outside quotes', async () => {
+    const flake = 'src/bill.test.ts > suite > times out talking to billing';
+    const chainedCommands = [
+      'npx vitest run; echo after',
+      'npx vitest run -t "a\\\\"; echo after',
+    ];
+    for (const command of chainedCommands) {
+      const step = await testsStep.run(
+        ctx({
+          config: cfg({
+            steps: { tests: { command } },
+            flakes: [flake],
+          }),
+          runCommand: async () =>
+            result({
+              exitCode: 1,
+              signal: null,
+              stdout: ` FAIL  ${flake}\n`,
+            }),
+        }),
+      );
+      expect(step.kind, command).toBe('fail');
+      if (step.kind === 'fail') {
+        expect(step.findings).toHaveLength(2);
+        expect(step.findings[0]).toEqual({
+          step: 'tests',
+          file: 'src/bill.test.ts',
+          line: 0,
+          rule: 'tests',
+          message: 'suite > times out talking to billing',
+        });
+        expect(step.findings[1]?.step).toBe('tests');
+        expect(step.findings[1]?.rule).toBe('tests');
+        expect(step.findings[1]?.message).toContain(';');
+      }
+    }
+  });
+
+  it('CONTRACT: refuses flake excusal and turns RED when tests command chains with || outside quotes', async () => {
+    const flake = 'src/bill.test.ts > suite > times out talking to billing';
+    const step = await testsStep.run(
+      ctx({
+        config: cfg({
+          steps: { tests: { command: 'npx vitest run || npm run fallback' } },
+          flakes: [flake],
+        }),
+        runCommand: async () =>
+          result({
+            exitCode: 1,
+            signal: null,
+            stdout: ` FAIL  ${flake}\n`,
+          }),
+      }),
+    );
+    expect(step.kind).toBe('fail');
+    if (step.kind === 'fail') {
+      expect(step.findings).toHaveLength(2);
+      expect(step.findings[0]).toEqual({
+        step: 'tests',
+        file: 'src/bill.test.ts',
+        line: 0,
+        rule: 'tests',
+        message: 'suite > times out talking to billing',
+      });
+      expect(step.findings[1]?.step).toBe('tests');
+      expect(step.findings[1]?.rule).toBe('tests');
+      expect(step.findings[1]?.message).toContain('||');
+    }
+  });
+
+  it('GUARD: keeps real non-flake failures, error paths, and excused report format unchanged', async () => {
+    const flake = 'src/bill.test.ts > suite > times out talking to billing';
+    const real = await testsStep.run(
+      ctx({
+        config: cfg({
+          steps: { tests: { command: 'npx vitest run' } },
+          flakes: [flake],
+        }),
+        runCommand: async () =>
+          result({
+            exitCode: 1,
+            stdout: ` FAIL  ${flake}\n FAIL  src/a.test.ts > suite > real bug\n`,
+          }),
+      }),
+    );
+    expect(real).toEqual({
+      kind: 'fail',
+      name: 'tests',
+      findings: [{ step: 'tests', file: 'src/a.test.ts', line: 0, rule: 'tests', message: 'suite > real bug' }],
+    });
+
+    const unparseable = await testsStep.run(
+      ctx({
+        config: cfg({
+          steps: { tests: { command: 'npx vitest run' } },
+          flakes: [flake],
+        }),
+        runCommand: async () => result({ exitCode: 1, stdout: 'fatal runner crash' }),
+      }),
+    );
+    expect(unparseable.kind).toBe('error');
+
+    const excused = await testsStep.run(
+      ctx({
+        config: cfg({
+          steps: { tests: { command: 'npx vitest run' } },
+          flakes: [flake],
+        }),
+        runCommand: async () => result({ exitCode: 1, stdout: ` FAIL  ${flake}\n` }),
+      }),
+    );
+    expect(excused.kind).toBe('pass');
+    const report = formatReport({
+      kind: 'green',
+      exitCode: EXIT_GREEN,
+      baseRef: 'main',
+      mergeBaseSha: 'abc1234',
+      headSha: 'def5678',
+      warnings: [],
+      steps: [excused],
+    });
+    expect(report).toContain(`tests           pass  (excused 1: ${flake})`);
   });
 });
 

@@ -3,6 +3,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { stripAnsi } from './ansi.js';
 import {
   classifyCommandFailure,
   combinedOutput,
@@ -23,7 +24,7 @@ import {
   stableEslintMessage,
 } from './diff.js';
 import { materializeCommit } from './git.js';
-import { classifyFailedTests, parseTestRun } from './flakes.js';
+import { classifyFailedTests, parseTestRun, type TestFailure } from './flakes.js';
 import { extractJson } from './json.js';
 import { runLineChecks } from './line-checks.js';
 import {
@@ -283,6 +284,84 @@ export const typecheckStep: GateStep = {
   },
 };
 
+const COVERAGE_FAILURE_PATTERNS: readonly RegExp[] = [
+  /\bcoverage\s+for\s+[^\n]*?\bdoes\s+not\s+meet\b/i,
+  /\bdoes\s+not\s+meet\b[^\n]*?\bthreshold\b/i,
+  /\bcoverage\s+threshold\b[^\n]*?\bnot\s+met\b/i,
+  /\buncovered\s+count\s+for\b[^\n]*?\bexceeds\b[^\n]*?\bthreshold\b/i,
+];
+
+function unquotedChainOperator(command: string): ';' | '||' | undefined {
+  let quote: "'" | '"' | undefined;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = undefined;
+      }
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '\\' && i + 1 < command.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        quote = undefined;
+      }
+      continue;
+    }
+    if (ch === '\\' && i + 1 < command.length) {
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === ';') {
+      return ';';
+    }
+    if (ch === '|' && command[i + 1] === '|') {
+      return '||';
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Flakes may excuse a run only when the runner exited 1 cleanly with no
+ * coverage-threshold failure and no unquoted `;` / `||` command chain that
+ * could fail independently of the parsed test failure.
+ */
+function flakeExcusalBlocker(command: string, result: CommandResult, output: string): string | undefined {
+  if (result.signal !== null) {
+    return `flakes not excused: test runner terminated by signal ${result.signal}`;
+  }
+  if (result.exitCode !== 1) {
+    return `flakes not excused: test runner exited ${result.exitCode ?? 'null'} (expected 1)`;
+  }
+  const cleanOutput = stripAnsi(output);
+  if (COVERAGE_FAILURE_PATTERNS.some((pattern) => pattern.test(cleanOutput))) {
+    return 'flakes not excused: output reported a coverage threshold failure';
+  }
+  const chainOp = unquotedChainOperator(command);
+  if (chainOp !== undefined) {
+    return `flakes not excused: tests command chains with "${chainOp}" outside quotes`;
+  }
+  return undefined;
+}
+
+function testFailureFinding(test: TestFailure): Finding {
+  return {
+    step: 'tests',
+    file: test.file || 'tests',
+    line: 0,
+    rule: 'tests',
+    message: test.name,
+  };
+}
+
 export const testsStep: GateStep = {
   name: 'tests',
   scopeToDiff: false,
@@ -297,9 +376,10 @@ export const testsStep: GateStep = {
     if (ran.result.exitCode === 0) {
       return { kind: 'pass', name: 'tests' };
     }
-    const failures = parseTestRun(ran.result.stdout, combinedOutput(ran.result));
+    const combined = combinedOutput(ran.result);
+    const failures = parseTestRun(ran.result.stdout, combined);
     if (!failures || failures.length === 0) {
-      const snippet = tailSnippet(combinedOutput(ran.result));
+      const snippet = tailSnippet(combined);
       return {
         kind: 'error',
         name: 'tests',
@@ -310,6 +390,17 @@ export const testsStep: GateStep = {
     }
     const classified = classifyFailedTests(failures, ctx.config.flakes);
     if (classified.unknown.length === 0) {
+      const blocker = flakeExcusalBlocker(ran.command, ran.result, combined);
+      if (blocker !== undefined) {
+        return {
+          kind: 'fail',
+          name: 'tests',
+          findings: [
+            ...failures.map(testFailureFinding),
+            { step: 'tests', file: 'tests', line: 0, rule: 'tests', message: blocker },
+          ],
+        };
+      }
       if (classified.matched.length === 0) {
         return { kind: 'pass', name: 'tests' };
       }
@@ -322,13 +413,7 @@ export const testsStep: GateStep = {
     return {
       kind: 'fail',
       name: 'tests',
-      findings: classified.unknown.map((test) => ({
-        step: 'tests',
-        file: test.file || 'tests',
-        line: 0,
-        rule: 'tests',
-        message: test.name,
-      })),
+      findings: classified.unknown.map(testFailureFinding),
     };
   },
 };

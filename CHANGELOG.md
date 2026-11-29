@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Restrict `tests` flake excusal so a flake-listed failure can excuse only a
+  clean exit-1 test failure with no signal, no coverage-threshold failure
+  message (Vitest/Jest), and no unquoted `;` or `||` shell command chain.
+  Otherwise flakes are ignored and the step fails RED, listing the failed
+  tests plus an extra `tests` finding explaining why excusal was refused.
+  `&&` chains, quoted `;` / `||`, real non-flake failures, error paths, and
+  the `excused` report format are unchanged.
+
 ## [0.4.1] - 2026-11-29
 
 ### Fixed
