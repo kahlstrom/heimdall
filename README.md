@@ -214,9 +214,11 @@ ignored.
 
 `setup` / `teardown`: command lists (for example start/stop a disposable
 database). Setup failure is a GATE ERROR. Teardown always runs after setup is
-attempted. Setup/teardown use the same default timeout as steps (`300000` ms).
-A missing setup/teardown command (shell exit 127) names the top-level key and
-the failing command and its index, not `steps.setup.command`.
+attempted. On a normal run, setup and teardown use the same default timeout as
+steps (`300000` ms). After an interrupt, teardown gets a `15000` ms timeout, and
+a second signal force-exits with exit 2. A missing setup/teardown command (shell
+exit 127) names the top-level key and the failing command and its index, not
+`steps.setup.command`.
 
 `testGlobs`: repo-relative globs that identify test and config files for the
 built-in `test-import` and `test-env` checks. When omitted, Heimdall uses the
@@ -328,8 +330,8 @@ that base.
 
 ### no-silencing
 
-On by default for added lines in `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, and
-`.cjs` files (not `.mts` / `.cts`). Each hit prints
+On by default for added lines in `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`,
+`.cjs`, `.mts`, and `.cts` files. Each hit prints
 `file:line [no-silencing] message`. It flags:
 
 - Bare `void identifier;` statements used to silence unused warnings. Not
@@ -532,7 +534,10 @@ parsed). A runner crash with no parseable output is a **GATE ERROR**.
   `FAIL file > suite > title` and jest `● suite › title`. A flake matches only
   `file > full title`. File-load failures, failing hooks, unhandled errors, and
   any other failure with no `FAIL file > title` line cannot be flakes: if the
-  runner exits non-zero, those keep the tests step **RED**.
+  runner exits non-zero, those keep the tests step **RED**. Flakes are excused
+  only when the runner exits `1` with no signal, no coverage-threshold failure,
+  and a tests command with no unquoted `;`, `||`, or newline chain. Otherwise
+  the step stays **RED**.
 
 If a command fails and the output cannot be parsed, that is a **GATE ERROR**.
 A missing command (shell exit 127) is a GATE ERROR that names the step and
