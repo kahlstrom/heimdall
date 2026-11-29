@@ -17,7 +17,7 @@ import {
   withTempGateHome,
   writeHomeGateConfig,
 } from '../test/helpers/gate-test.js';
-import { atomicPidSnippet, isProcessAlive, nodeCommand, waitForFile } from '../test/helpers/process.js';
+import { atomicPidFileSnippet, atomicPidSnippet, isProcessAlive, nodeCommand, waitForFile } from '../test/helpers/process.js';
 import { addWorktree, commitAll, git, withTempRepo, writeRepoFile } from '../test/helpers/temp-repo.js';
 
 type MaterializeSpyState = {
@@ -2440,7 +2440,6 @@ describe('run tmpDir and exit-hook cleanup', () => {
     await seededRepo(async (repo) => {
       const before = process.listeners('exit');
       const pidFile = path.join(repo, 'live.pid');
-      const pidTmp = `${pidFile}.tmp`;
       let tmpDir: string | undefined;
       let baseDir: string | undefined;
       let tmpExistedBeforeHook = false;
@@ -2461,9 +2460,7 @@ describe('run tmpDir and exit-hook cleanup', () => {
             }
             return result({ exitCode: 1, stdout: eslintLegacyPayload(cwd, 'pre-existing') });
           }
-          const childCmd = nodeCommand(
-            `process.on('SIGTERM', () => {}); const fs = require('node:fs'); fs.writeFileSync(${JSON.stringify(pidTmp)}, String(process.pid)); fs.renameSync(${JSON.stringify(pidTmp)}, ${JSON.stringify(pidFile)}); setInterval(() => {}, 1000);`,
-          );
+          const childCmd = nodeCommand(atomicPidFileSnippet(pidFile, { ignoreSigterm: true }));
           const pending = realRunCommand(childCmd, cwd, env, { ...options, timeoutMs: 30_000 });
           try {
             livePid = Number(await waitForFile(pidFile, 10_000));
@@ -2657,10 +2654,7 @@ describe('teardown interrupt bounds', () => {
 
     await seededRepo(async (repo) => {
       const pidFile = path.join(repo, 'teardown.pid');
-      const pidTmp = `${pidFile}.tmp`;
-      const teardownCmd = nodeCommand(
-        `process.on('SIGTERM', () => {}); const fs = require('node:fs'); fs.writeFileSync(${JSON.stringify(pidTmp)}, String(process.pid)); fs.renameSync(${JSON.stringify(pidTmp)}, ${JSON.stringify(pidFile)}); setInterval(() => {}, 1000);`,
-      );
+      const teardownCmd = nodeCommand(atomicPidFileSnippet(pidFile, { ignoreSigterm: true }));
       writeGateConfig(repo, {
         steps: { tests: { command: 'npm test' } },
         teardown: [teardownCmd],

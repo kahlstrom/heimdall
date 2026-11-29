@@ -307,7 +307,7 @@ describe('startGateCli', () => {
         await done;
         expect(runtime.exitCode).not.toBe(0);
         expect(runtime.exitCode).toBe(EXIT_GATE_ERROR);
-        await waitFor(() => !isProcessAlive(pid), 10_000);
+        // The pid is the direct child of runCommand (sh execs node), so it is reaped before `done` resolves.
         expect(isProcessAlive(pid)).toBe(false);
       } finally {
         if (!emitted) {

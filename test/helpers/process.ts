@@ -39,12 +39,25 @@ export function nodeCommand(source: string): string {
   return `${process.execPath} -e ${JSON.stringify(source)}`;
 }
 
-export function atomicPidSnippet(envKey: string): string {
+export type PidSnippetOptions = { readonly ignoreSigterm?: boolean };
+
+function pidSnippet(targetExpression: string, options: PidSnippetOptions): string {
   return [
+    ...(options.ignoreSigterm === true ? ["process.on('SIGTERM', () => {});"] : []),
     "const fs = require('node:fs');",
-    `const target = process.env[${JSON.stringify(envKey)}];`,
+    `const target = ${targetExpression};`,
     "fs.writeFileSync(target + '.tmp', String(process.pid));",
     "fs.renameSync(target + '.tmp', target);",
     'setInterval(() => {}, 1000);',
   ].join(' ');
+}
+
+/** `node -e` / script source that atomically writes its pid to the file named by `process.env[envKey]`, then hangs. */
+export function atomicPidSnippet(envKey: string, options: PidSnippetOptions = {}): string {
+  return pidSnippet(`process.env[${JSON.stringify(envKey)}]`, options);
+}
+
+/** Same as `atomicPidSnippet`, for a pid file path known when the command is built (no env var needed). */
+export function atomicPidFileSnippet(pidFile: string, options: PidSnippetOptions = {}): string {
+  return pidSnippet(JSON.stringify(pidFile), options);
 }

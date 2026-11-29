@@ -481,7 +481,7 @@ describe('runCommand', () => {
     const parentSrc = path.join(dir, 'parent.js');
     fs.writeFileSync(
       childSrc,
-      `process.on('SIGTERM', () => {});\n${atomicPidSnippet('GATE_CHILD_PID')}\n`,
+      `${atomicPidSnippet('GATE_CHILD_PID', { ignoreSigterm: true })}\n`,
     );
     fs.writeFileSync(
       parentSrc,
@@ -502,6 +502,7 @@ describe('runCommand', () => {
         },
         { timeoutMs: 300_000 },
       );
+      // Fake timers auto-advance with real time (shouldAdvanceTime), so these 10 s waits are real-time bounds.
       const resolvedParentPid = Number(await waitForFile(parentPidFile, 10_000));
       const resolvedChildPid = Number(await waitForFile(childPidFile, 10_000));
       parentPid = resolvedParentPid;
@@ -510,10 +511,12 @@ describe('runCommand', () => {
       expect(isProcessAlive(resolvedChildPid)).toBe(true);
 
       // Both pid files exist and child has installed its SIGTERM handler; trigger the real timeout.
+      // Only runCommand's timeoutTimer is pending here (waitForFile is done), so this fires the timeout path.
       vi.advanceTimersToNextTimer();
 
       const result = await pending;
       expect(result.timedOut).toBe(true);
+      // The SIGTERM-ignoring grandchild is not a direct child of runCommand, so it can read as alive until reaped: poll.
       const allDead = await waitUntil(
         () => !isProcessAlive(resolvedParentPid) && !isProcessAlive(resolvedChildPid),
         5_000,
@@ -551,8 +554,7 @@ describe('runCommand', () => {
       abort.abort('SIGTERM');
       const result = await pending;
       expect(result.timedOut).toBe(false);
-      const dead = await waitUntil(() => !isProcessAlive(pid), 5_000);
-      expect(dead).toBe(true);
+      // The pid is the direct child of runCommand (sh execs node), so it is reaped before `pending` resolves.
       expect(isProcessAlive(pid)).toBe(false);
       expect(result.exitCode === 0).toBe(false);
     } finally {
@@ -605,7 +607,7 @@ describe('killActiveProcessGroups', () => {
       leafScript: path.join(dir, 'leaf.js'),
       rootScript: path.join(dir, 'root.js'),
     };
-    fs.writeFileSync(paths.leafScript, `process.on('SIGTERM', () => {});\n${atomicPidSnippet('LEAF_PID')}\n`);
+    fs.writeFileSync(paths.leafScript, `${atomicPidSnippet('LEAF_PID', { ignoreSigterm: true })}\n`);
     fs.writeFileSync(
       paths.rootScript,
       `process.on('SIGTERM', () => {});\nrequire('node:child_process').spawn(process.execPath, ${JSON.stringify([paths.leafScript])}, { stdio: 'ignore', env: process.env });\n${atomicPidSnippet('ROOT_PID')}\n`,
