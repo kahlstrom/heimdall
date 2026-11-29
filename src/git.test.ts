@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   currentBranchName,
   enclosingGitRoot,
@@ -17,6 +17,7 @@ import {
   splitNul,
 } from './git.js';
 import { posixShellQuote, withFakeBinOnPath } from '../test/helpers/gate-test.js';
+import { isProcessAlive } from '../test/helpers/process.js';
 import { addWorktree, commitAll, git, withTempRepo, writeRepoFile } from '../test/helpers/temp-repo.js';
 
 async function withArchiveDest(fn: (dest: string) => Promise<void>): Promise<void> {
@@ -466,22 +467,34 @@ function snapshotDir(root: string): ReadonlyArray<{ readonly rel: string; readon
   return entries;
 }
 
-function isPidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
+const SPAWN_WAIT_MS = 15_000;
+const SETTLE_WAIT_MS = 10_000;
+const SIGTERM_GRACE_POLL_MS = 250;
+const KILL_GRACE_ADVANCE_MS = 250;
+
+function killSurvivingPids(pids: readonly number[]): void {
+  for (const pid of pids) {
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      // already exited
+    }
   }
 }
 
-async function waitForCondition(predicate: () => boolean, timeoutMs = 2000): Promise<boolean> {
+async function waitForCondition(
+  predicate: () => boolean,
+  timeoutMs: number,
+  schedule: typeof setTimeout,
+): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (predicate()) {
       return true;
     }
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await new Promise<void>((resolve) => {
+      schedule(resolve, 20);
+    });
   }
   return predicate();
 }
@@ -503,7 +516,7 @@ function slowGitShim(pidFile: string): string {
   const target = posixShellQuote(pidFile);
   return [
     '#!/bin/sh',
-    'sleep 30 &',
+    'sleep 60 &',
     'child=$!',
     `printf '%s\\n%s\\n' "$$" "$child" > ${tmpFile}`,
     `mv ${tmpFile} ${target}`,
@@ -542,6 +555,67 @@ async function withSlowGitRun(
       });
     },
   );
+}
+
+async function assertSlowMaterializeStopsOn(params: {
+  readonly repo: string;
+  readonly sha: string;
+  readonly dest: string;
+  readonly pidFile: string;
+  readonly options: { readonly abortSignal?: AbortSignal; readonly timeoutMs?: number };
+  readonly trigger: (pids: readonly number[]) => void;
+  readonly expectedError: string;
+}): Promise<void> {
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const pids: number[] = [];
+  // Fake setTimeout/clearTimeout so materializeCommit's timeout timer cannot expire before the shim spawns.
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    const pending = materializeCommit(params.repo, params.sha, params.dest, params.options);
+    const spawned = await waitForCondition(
+      () => readPidFile(params.pidFile).length >= 2,
+      SPAWN_WAIT_MS,
+      realSetTimeout,
+    );
+    expect(spawned).toBe(true);
+    pids.push(...readPidFile(params.pidFile));
+    expect(pids.length).toBeGreaterThanOrEqual(2);
+
+    params.trigger(pids);
+
+    const exitedOnTerm = await waitForCondition(
+      () => pids.every((pid) => !isProcessAlive(pid)),
+      SIGTERM_GRACE_POLL_MS,
+      realSetTimeout,
+    );
+    if (!exitedOnTerm) {
+      vi.advanceTimersByTime(KILL_GRACE_ADVANCE_MS);
+    }
+
+    let deadlineTimer: ReturnType<typeof realSetTimeout> | undefined;
+    const settled = await Promise.race([
+      pending,
+      new Promise<'settle-timeout'>((resolve) => {
+        deadlineTimer = realSetTimeout(() => resolve('settle-timeout'), SETTLE_WAIT_MS);
+      }),
+    ]);
+    if (deadlineTimer !== undefined) {
+      realClearTimeout(deadlineTimer);
+    }
+    expect(settled).not.toBe('settle-timeout');
+    expect(settled).toEqual({ ok: false, error: params.expectedError });
+
+    const allDead = await waitForCondition(
+      () => pids.every((pid) => !isProcessAlive(pid)),
+      SETTLE_WAIT_MS,
+      realSetTimeout,
+    );
+    expect(allDead).toBe(true);
+  } finally {
+    vi.useRealTimers();
+    killSurvivingPids(pids);
+  }
 }
 
 async function assertSubmoduleMaterialize(
@@ -730,38 +804,40 @@ describe('materializeCommit', () => {
       preAborted.abort();
       const immediate = await materializeCommit(repo, sha, dest, { abortSignal: preAborted.signal });
       expect(immediate).toEqual({ ok: false, error: `git archive ${sha} interrupted` });
+      expect(fs.existsSync(pidFile)).toBe(false);
 
       const controller = new AbortController();
-      const started = Date.now();
-      const pending = materializeCommit(repo, sha, dest, {
-        abortSignal: controller.signal,
-        timeoutMs: 10_000,
+      await assertSlowMaterializeStopsOn({
+        repo,
+        sha,
+        dest,
+        pidFile,
+        options: { abortSignal: controller.signal, timeoutMs: 10_000 },
+        trigger: (pids) => {
+          expect(pids.every((pid) => isProcessAlive(pid))).toBe(true);
+          controller.abort();
+        },
+        expectedError: `git archive ${sha} interrupted`,
       });
-      const spawned = await waitForCondition(() => readPidFile(pidFile).length >= 2, 3000);
-      expect(spawned).toBe(true);
-      const pids = readPidFile(pidFile);
-      controller.abort();
-      const result = await pending;
-      expect(Date.now() - started).toBeLessThan(5000);
-      expect(result).toEqual({ ok: false, error: `git archive ${sha} interrupted` });
-      const allDead = await waitForCondition(() => pids.every((pid) => !isPidAlive(pid)), 3000);
-      expect(allDead).toBe(true);
     });
   });
 
   it('GUARD: stops every child and returns the same error message on timeout', async () => {
     await withSlowGitRun(async ({ repo, sha, dest, pidFile }) => {
-      const started = Date.now();
-      const pending = materializeCommit(repo, sha, dest, { timeoutMs: 1000 });
-      const spawned = await waitForCondition(() => readPidFile(pidFile).length >= 2, 1500);
-      const result = await pending;
-      expect(spawned).toBe(true);
-      expect(Date.now() - started).toBeLessThan(5000);
-      expect(result).toEqual({ ok: false, error: 'git archive | tar timed out after 1000ms' });
-      const pids = readPidFile(pidFile);
-      expect(pids.length).toBeGreaterThanOrEqual(2);
-      const allDead = await waitForCondition(() => pids.every((pid) => !isPidAlive(pid)), 3000);
-      expect(allDead).toBe(true);
+      await assertSlowMaterializeStopsOn({
+        repo,
+        sha,
+        dest,
+        pidFile,
+        options: { timeoutMs: 1000 },
+        trigger: (pids) => {
+          vi.advanceTimersByTime(999);
+          expect(vi.getTimerCount()).toBe(1);
+          expect(pids.every((pid) => isProcessAlive(pid))).toBe(true);
+          vi.advanceTimersByTime(1);
+        },
+        expectedError: 'git archive | tar timed out after 1000ms',
+      });
     });
   });
 
