@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Share one lazily materialized merge-base copy per run (`$HEIMDALL_TMP/merge-base`,
+  owned by `runner.ts` and removed in its `finally` block) across `eslint`,
+  `knip`, `knip-production`, and `architecture` instead of materializing and
+  linking `node_modules` separately per step. Materialization failures are
+  memoized across steps while each step keeps its own
+  `cannot compute <step> baseline at <sha>: ...` error, `materializeCommit`
+  submodule and LFS notes become run warnings once per run, and the
+  `node_modules` walk skips git-ignored directories (while still linking
+  ignored directories literally named `node_modules`) via one
+  `git ls-files --others --ignored --exclude-standard --directory` call.
+- Reword `materializeCommit` abort and timeout errors from
+  `git archive <sha> interrupted` / `git archive | tar timed out after <N>ms`
+  to `materializing <sha> interrupted` /
+  `materializing <sha> timed out after <N>ms`.
+
 ### Fixed
 
 - Materialize merge-base commits with a temporary index outside `.git`

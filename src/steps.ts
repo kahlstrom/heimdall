@@ -23,7 +23,7 @@ import {
   relativizeFindingPaths,
   stableEslintMessage,
 } from './diff.js';
-import { materializeCommit } from './git.js';
+import { listIgnoredDirs, materializeCommit } from './git.js';
 import { classifyFailedTests, parseTestRun, type TestFailure } from './flakes.js';
 import { extractJson } from './json.js';
 import { runLineChecks } from './line-checks.js';
@@ -53,6 +53,32 @@ import {
   type StepResult,
 } from './types.js';
 
+type MergeBaseCopy = {
+  readonly dir: string;
+  readonly linkedNodeModules: boolean;
+};
+
+type MergeBaseOutcome =
+  | { readonly ok: true; readonly value: MergeBaseCopy }
+  | { readonly ok: false; readonly stage: 'materialize' | 'share-node-modules'; readonly error: string };
+
+type MergeBaseSessionOptions = {
+  readonly cwd: string;
+  readonly mergeBaseSha: string;
+  readonly tmpDir: string;
+  readonly abortSignal?: AbortSignal;
+  readonly onNotes?: (notes: readonly string[]) => void;
+};
+
+/**
+ * Lazy, memoized merge-base checkout shared across baseline steps in one run.
+ * Owned by runner.ts, which disposes it in its finally block.
+ */
+type MergeBaseSession = {
+  ensure(timeoutMs: number): Promise<MergeBaseOutcome>;
+  dispose(): void;
+};
+
 export type StepContext = {
   readonly cwd: string;
   readonly tmpDir: string;
@@ -60,6 +86,7 @@ export type StepContext = {
   readonly scope: DiffScope;
   readonly runCommand: RunCommandFn;
   readonly env: NodeJS.ProcessEnv;
+  readonly mergeBase: MergeBaseSession;
   readonly abortSignal?: AbortSignal;
   readonly nodeHeap?: NodeHeap;
 };
@@ -567,15 +594,57 @@ const knipProductionStep: GateStep = newVsBaseCommandStep(
 );
 
 /**
- * Materialize the merge-base under HEIMDALL_TMP (itself under os.tmpdir), run
- * `command` there, and parse findings. The copy is removed afterwards; the
- * runner's teardown still deletes HEIMDALL_TMP on abort, timeout, or crash.
+ * Create the per-run shared merge-base copy handle under `tmpDir/merge-base`.
+ * Materialization and `node_modules` sharing run lazily on first `ensure()`
+ * call and are memoized (success or failure) for every subsequent step.
+ * `runner.ts` owns the copy and calls `dispose()` in its `finally` block.
+ */
+export function createMergeBaseSession(options: MergeBaseSessionOptions): MergeBaseSession {
+  const dest = path.join(options.tmpDir, 'merge-base');
+  // Steps run sequentially in runner.ts, so a cached outcome needs no locking.
+  let cached: MergeBaseOutcome | undefined;
+
+  return {
+    async ensure(timeoutMs: number): Promise<MergeBaseOutcome> {
+      if (cached !== undefined) {
+        return cached;
+      }
+      const materialized = await materializeCommit(options.cwd, options.mergeBaseSha, dest, {
+        timeoutMs,
+        ...(options.abortSignal !== undefined ? { abortSignal: options.abortSignal } : {}),
+      });
+      if (!materialized.ok) {
+        fs.rmSync(dest, { recursive: true, force: true });
+        cached = { ok: false, stage: 'materialize', error: materialized.error };
+        return cached;
+      }
+      if (materialized.value.notes.length > 0) {
+        options.onNotes?.(materialized.value.notes);
+      }
+      const linked = shareNodeModules(options.cwd, dest);
+      if (!linked.ok) {
+        fs.rmSync(dest, { recursive: true, force: true });
+        cached = { ok: false, stage: 'share-node-modules', error: linked.error };
+        return cached;
+      }
+      cached = { ok: true, value: { dir: dest, linkedNodeModules: linked.value } };
+      return cached;
+    },
+    dispose(): void {
+      fs.rmSync(dest, { recursive: true, force: true });
+    },
+  };
+}
+
+/**
+ * Run `command` inside the run's shared merge-base copy (`ctx.mergeBase`) and
+ * parse findings. The copy is owned by `runner.ts` and removed in its `finally`
+ * block; individual steps never delete it.
  *
- * Step-agnostic on purpose: knip, architecture, and eslint pass their name
- * and parser. Pair with findingsNotInBase to keep only findings that are new
- * versus base. `mapParsed` runs while the copy still exists so absolute tool
- * paths can be rewritten against that single `baseRoot`; the copy is then
- * deleted and callers must not look it up again.
+ * Step-agnostic on purpose: knip, knip-production, architecture, and eslint
+ * pass their name and parser. Pair with findingsNotInBase to keep only findings
+ * that are new versus base. `mapParsed` rewrites absolute tool paths against
+ * the shared `baseRoot` before returning.
  */
 export async function findingsAtMergeBase<T>(
   ctx: StepContext,
@@ -584,41 +653,32 @@ export async function findingsAtMergeBase<T>(
   parse: (output: string) => Result<T>,
   mapParsed: (value: T, baseRoot: string) => T,
 ): Promise<T | StepResult> {
-  const dest = path.join(ctx.tmpDir, `${stepName}-base`);
-  try {
-    const timeoutMs = stepTimeoutMs(ctx.config, stepName);
-    const materialized = await materializeCommit(ctx.cwd, ctx.scope.mergeBaseSha, dest, {
-      timeoutMs,
-      ...(ctx.abortSignal !== undefined ? { abortSignal: ctx.abortSignal } : {}),
-    });
-    if (!materialized.ok) {
+  const timeoutMs = stepTimeoutMs(ctx.config, stepName);
+  const base = await ctx.mergeBase.ensure(timeoutMs);
+  if (!base.ok) {
+    if (base.stage === 'materialize') {
       return {
         kind: 'error',
         name: stepName,
-        reason: `cannot compute ${stepName} baseline at ${ctx.scope.mergeBaseSha}: ${materialized.error}`,
+        reason: `cannot compute ${stepName} baseline at ${ctx.scope.mergeBaseSha}: ${base.error}`,
       };
     }
-    const linked = shareNodeModules(ctx.cwd, dest);
-    if (!linked.ok) {
-      return { kind: 'error', name: stepName, reason: linked.error };
-    }
-    const baseEnv = baselineEnv(ctx.env, linked.value);
-    const baseRan = await ctx.runCommand(command, dest, baseEnv, runCommandOptions(ctx, timeoutMs));
-    const failure = classifyCommandFailure(stepName, command, baseRan, timeoutMs, classifyOptions(ctx));
-    if (failure) {
-      return commandFailureStep(stepName, failure, `${stepName} baseline`);
-    }
-    const parsed = parseOrError(stepName, parse(baseRan.stdout), baseRan);
-    if (isStepResult(parsed)) {
-      if (parsed.kind === 'error') {
-        return { kind: 'error', name: stepName, reason: `${stepName} baseline: ${parsed.reason}` };
-      }
-      return parsed;
-    }
-    return mapParsed(parsed, dest);
-  } finally {
-    fs.rmSync(dest, { recursive: true, force: true });
+    return { kind: 'error', name: stepName, reason: base.error };
   }
+  const baseEnv = baselineEnv(ctx.env, base.value.linkedNodeModules);
+  const baseRan = await ctx.runCommand(command, base.value.dir, baseEnv, runCommandOptions(ctx, timeoutMs));
+  const failure = classifyCommandFailure(stepName, command, baseRan, timeoutMs, classifyOptions(ctx));
+  if (failure) {
+    return commandFailureStep(stepName, failure, `${stepName} baseline`);
+  }
+  const parsed = parseOrError(stepName, parse(baseRan.stdout), baseRan);
+  if (isStepResult(parsed)) {
+    if (parsed.kind === 'error') {
+      return { kind: 'error', name: stepName, reason: `${stepName} baseline: ${parsed.reason}` };
+    }
+    return parsed;
+  }
+  return mapParsed(parsed, base.value.dir);
 }
 
 const PNPM_VERIFY_DEPS_ENV = 'pnpm_config_verify_deps_before_run';
@@ -650,11 +710,12 @@ function isDirectoryLike(entry: fs.Dirent, full: string): boolean {
 
 /**
  * Every node_modules in the live checkout, including workspace packages.
- * Contents of node_modules and .git are not walked.
+ * Contents of node_modules, .git, and git-ignored directories are not walked,
+ * except that an ignored directory literally named `node_modules` is recorded.
  */
-function checkoutNodeModulesDirs(fromRepo: string): string[] {
+function checkoutNodeModulesDirs(fromRepo: string, ignoredDirs: ReadonlySet<string>): string[] {
   const found: string[] = [];
-  const walk = (dir: string): void => {
+  const walk = (dir: string, relPrefix: string): void => {
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -673,11 +734,15 @@ function checkoutNodeModulesDirs(fromRepo: string): string[] {
         continue;
       }
       if (entry.isDirectory()) {
-        walk(full);
+        const rel = relPrefix === '' ? entry.name : `${relPrefix}/${entry.name}`;
+        if (ignoredDirs.has(rel)) {
+          continue;
+        }
+        walk(full, rel);
       }
     }
   };
-  walk(fromRepo);
+  walk(fromRepo, '');
   return found;
 }
 
@@ -777,8 +842,12 @@ function shareNodeModules(fromRepo: string, dest: string): Result<boolean> {
     return ok(undefined);
   };
 
+  const ignored = listIgnoredDirs(fromRoot);
+  if (!ignored.ok) {
+    return shareNodeModulesError(ignored.error);
+  }
   let linked = false;
-  for (const src of checkoutNodeModulesDirs(fromRoot)) {
+  for (const src of checkoutNodeModulesDirs(fromRoot, ignored.value)) {
     const rel = pathInside(fromRoot, src);
     if (rel === undefined) {
       continue;

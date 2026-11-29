@@ -2,11 +2,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { runCommand } from './command.js';
 import {
   STEPS,
   architectureStep,
+  createMergeBaseSession,
   eslintStep,
   findingsAtMergeBase,
   jscpdStep,
@@ -44,11 +45,23 @@ const emptyScope: DiffScope = {
 };
 
 function ctx(overrides: Partial<StepContext> & { config: GateConfig; runCommand: StepContext['runCommand'] }): StepContext {
+  const cwd = overrides.cwd ?? STEP_FILES;
+  const tmpDir = overrides.tmpDir ?? '/tmp/gate-run';
+  const scope = overrides.scope ?? emptyScope;
+  const mergeBase =
+    overrides.mergeBase ??
+    createMergeBaseSession({
+      cwd,
+      mergeBaseSha: scope.mergeBaseSha,
+      tmpDir,
+      ...(overrides.abortSignal !== undefined ? { abortSignal: overrides.abortSignal } : {}),
+    });
   return {
-    cwd: STEP_FILES,
-    tmpDir: '/tmp/gate-run',
-    scope: emptyScope,
+    cwd,
+    tmpDir,
+    scope,
     env: process.env,
+    mergeBase,
     ...overrides,
   };
 }
@@ -522,7 +535,7 @@ describe('eslintStep', () => {
           config: cfg({ steps: { eslint: { command: 'npx eslint -f json' } } }),
           runCommand: async (...args: Parameters<StepContext['runCommand']>) => {
             const cwd = args[1];
-            if (cwd.includes('eslint-base')) {
+            if (cwd.includes('merge-base')) {
               return result({ exitCode: 127, stderr: 'command not found' });
             }
             return result({ exitCode: 1, stdout: current });
@@ -898,7 +911,7 @@ describe('eslintStep', () => {
             scope,
             config: cfg({ steps: { eslint: { command: 'npx eslint -f json' } } }),
             runCommand: async (command, cwd) => {
-              const embeddedRoot = cwd.includes('eslint-base') && useRealpathInBase ? fs.realpathSync(cwd) : cwd;
+              const embeddedRoot = cwd.includes('merge-base') && useRealpathInBase ? fs.realpathSync(cwd) : cwd;
               return result({
                 exitCode: 1,
                 stdout: JSON.stringify([
@@ -954,7 +967,7 @@ describe('eslintStep', () => {
             scope,
             config: cfg({ steps: { eslint: { command: 'npx eslint -f json' } } }),
             runCommand: async (command, cwd) => {
-              if (cwd.includes('eslint-base')) {
+              if (cwd.includes('merge-base')) {
                 return result({
                   exitCode: 1,
                   stdout: reportFor(
@@ -985,7 +998,7 @@ describe('eslintStep', () => {
 function eslintTwoShot(current: string, base: string, exitCode = 1): StepContext['runCommand'] {
   return async (...args: Parameters<StepContext['runCommand']>) => {
     const cwd = args[1];
-    if (cwd.includes('eslint-base')) {
+    if (cwd.includes('merge-base')) {
       return result({ exitCode, stdout: base });
     }
     return result({ exitCode, stdout: current });
@@ -1980,7 +1993,7 @@ function knipReport(body: Record<string, unknown>): string {
 function knipTwoShot(
   current: string,
   base: string,
-  baseDir = 'knip-base',
+  baseDir = 'merge-base',
 ): StepContext['runCommand'] {
   return async (...args: Parameters<StepContext['runCommand']>) => {
     const cwd = args[1];
@@ -2122,7 +2135,7 @@ describe('knipStep', () => {
         files: [],
         issues: [{ file: 'src/lib.ts', exports: [{ name: 'helper', line: 1 }] }],
       });
-      const dest = path.join(tmpDir, 'knip-base');
+      const dest = path.join(tmpDir, 'merge-base');
       const step = await knipStep.run(
         ctx({
           cwd: repo,
@@ -2156,7 +2169,7 @@ describe('knipStep', () => {
           config: cfg({ steps: { knip: { command: 'npx knip --reporter json' } } }),
           runCommand: async (...args: Parameters<StepContext['runCommand']>) => {
             const cwd = args[1];
-            if (cwd.includes('knip-base')) {
+            if (cwd.includes('merge-base')) {
               const destDep = path.join(cwd, 'node_modules', 'root-dep');
               expect(fs.lstatSync(destDep).isSymbolicLink()).toBe(true);
               expect(fs.realpathSync(destDep)).toBe(
@@ -2197,7 +2210,7 @@ describe('knipStep', () => {
           runCommand: async (...args: Parameters<StepContext['runCommand']>) => {
             const cwd = args[1];
             const env = args[2];
-            if (cwd.includes('knip-base')) {
+            if (cwd.includes('merge-base')) {
               baseEnv = env;
               return result({ exitCode: 1, stdout: base });
             }
@@ -2228,7 +2241,7 @@ describe('knipStep', () => {
           config: cfg({ steps: { knip: { command: 'npx knip --reporter json' } } }),
           runCommand: async (...args: Parameters<StepContext['runCommand']>) => {
             const cwd = args[1];
-            if (cwd.includes('knip-base')) {
+            if (cwd.includes('merge-base')) {
               return result({ exitCode: 127, stderr: 'command not found' });
             }
             return result({ exitCode: 1, stdout: current });
@@ -2258,7 +2271,7 @@ describe('knipStep', () => {
           config: cfg({ steps: { knip: { command: 'npx knip --reporter json' } } }),
           runCommand: async (...args: Parameters<StepContext['runCommand']>) => {
             const cwd = args[1];
-            if (cwd.includes('knip-base')) {
+            if (cwd.includes('merge-base')) {
               return result({ exitCode: 0, stdout: 'knip baseline garbage' });
             }
             return result({ exitCode: 1, stdout: current });
@@ -2494,7 +2507,7 @@ describe('knip-production step', () => {
     expect(ran).toEqual({ kind: 'skipped', name: 'knip-production', reason: 'disabled' });
   });
 
-  it('fails only on findings new versus the merge-base, tags step knip-production, and uses its own baseline dir', async () => {
+  it('fails only on findings new versus the merge-base, tags step knip-production, and runs in the shared baseline dir', async () => {
     const step = knipProductionStepFromSteps();
     await withKnipRepo(async ({ repo, tmpDir, scope }) => {
       const current = knipReport({
@@ -2522,11 +2535,11 @@ describe('knip-production step', () => {
           config: cfg({ steps: { 'knip-production': { command: KNIP_PRODUCTION_COMMAND } } }),
           runCommand: async (...args) => {
             seenCwds.push(args[1]);
-            return knipTwoShot(current, base, 'knip-production-base')(...args);
+            return knipTwoShot(current, base)(...args);
           },
         }),
       );
-      expect(seenCwds).toEqual([repo, path.join(tmpDir, 'knip-production-base')]);
+      expect(seenCwds).toEqual([repo, path.join(tmpDir, 'merge-base')]);
       expect(res.kind).toBe('fail');
       if (res.kind === 'fail') {
         expect(res.name).toBe('knip-production');
@@ -2555,7 +2568,7 @@ describe('knip-production step', () => {
           tmpDir,
           scope,
           config: cfg({ steps: { 'knip-production': { command: KNIP_PRODUCTION_COMMAND } } }),
-          runCommand: knipTwoShot(report, report, 'knip-production-base'),
+          runCommand: knipTwoShot(report, report),
         }),
       );
       expect(res).toEqual({ kind: 'pass', name: 'knip-production' });
@@ -2575,7 +2588,7 @@ describe('knip-production step', () => {
         if (command === config.steps.knip?.command) {
           return result({ exitCode: 0, stdout: knipReport({ files: [], issues: [] }) });
         }
-        if (cwd.includes('knip-production-base')) {
+        if (cwd.includes('merge-base')) {
           return result({ exitCode: 0, stdout: knipReport({ files: [], issues: [] }) });
         }
         return result({
@@ -2630,7 +2643,7 @@ function architectureReport(violations: readonly unknown[]): string {
 function architectureTwoShot(current: string, base: string): StepContext['runCommand'] {
   return async (...args: Parameters<StepContext['runCommand']>) => {
     const cwd = args[1];
-    if (cwd.includes('architecture-base')) {
+    if (cwd.includes('merge-base')) {
       return result({ exitCode: 1, stdout: base });
     }
     return result({ exitCode: 1, stdout: current });
@@ -2834,7 +2847,7 @@ describe('architectureStep', () => {
           config: cfg({ steps: { architecture: { command: ARCHITECTURE_COMMAND } } }),
           runCommand: async (...args: Parameters<StepContext['runCommand']>) => {
             const cwd = args[1];
-            if (cwd.includes('architecture-base')) {
+            if (cwd.includes('merge-base')) {
               return result({ exitCode: 127, stderr: 'command not found' });
             }
             return result({ exitCode: 1, stdout: current });
@@ -2928,26 +2941,30 @@ describe('findingsAtMergeBase', () => {
       commitAll(repo, 'feat');
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-base-findings-'));
       try {
-        const dest = path.join(tmpDir, 'jscpd-base');
+        const dest = path.join(tmpDir, 'merge-base');
+        const stepCtx = ctx({
+          cwd: repo,
+          tmpDir,
+          scope: { ...emptyScope, mergeBaseSha },
+          config: cfg({ steps: { jscpd: { command: 'fake-jscpd' } } }),
+          runCommand: async (command, cwd) => {
+            expect(command).toBe('fake-jscpd');
+            expect(cwd).toBe(dest);
+            expect(fs.readFileSync(path.join(cwd, 'src/a.ts'), 'utf8')).toBe('export const a = 1;\n');
+            return result({ exitCode: 0, stdout: 'src/a.ts\tduplicate\tclone\t1\n' });
+          },
+        });
         const parsed = await findingsAtMergeBase(
-          ctx({
-            cwd: repo,
-            tmpDir,
-            scope: { ...emptyScope, mergeBaseSha },
-            config: cfg({ steps: { jscpd: { command: 'fake-jscpd' } } }),
-            runCommand: async (command, cwd) => {
-              expect(command).toBe('fake-jscpd');
-              expect(cwd).toBe(dest);
-              expect(fs.readFileSync(path.join(cwd, 'src/a.ts'), 'utf8')).toBe('export const a = 1;\n');
-              return result({ exitCode: 0, stdout: 'src/a.ts\tduplicate\tclone\t1\n' });
-            },
-          }),
+          stepCtx,
           'jscpd',
           'fake-jscpd',
           parseFakeTsv,
           relativizeFindingPaths,
         );
         expect(parsed).toEqual([{ step: 'jscpd', file: 'src/a.ts', line: 1, rule: 'duplicate', message: 'clone' }]);
+        // Owned by the session/runner; kept alive across steps until dispose().
+        expect(fs.existsSync(dest)).toBe(true);
+        stepCtx.mergeBase.dispose();
         expect(fs.existsSync(dest)).toBe(false);
       } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -2961,7 +2978,7 @@ describe('findingsAtMergeBase', () => {
       commitAll(repo, 'base');
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-base-findings-'));
       try {
-        const dest = path.join(tmpDir, 'jscpd-base');
+        const dest = path.join(tmpDir, 'merge-base');
         const step = await findingsAtMergeBase(
           ctx({
             cwd: repo,
@@ -3052,7 +3069,7 @@ describe('findingsAtMergeBase', () => {
 
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-base-findings-'));
       try {
-        const dest = path.join(tmpDir, 'jscpd-base');
+        const dest = path.join(tmpDir, 'merge-base');
         let sawBaseCopy = false;
         const parsed = await findingsAtMergeBase(
           ctx({
@@ -3133,7 +3150,7 @@ describe('findingsAtMergeBase', () => {
           config: cfg({ steps: { jscpd: { command: 'fake-jscpd' } } }),
           runCommand: async (command, cwd, env) => {
             expect(command).toBe('fake-jscpd');
-            expect(cwd).toBe(path.join(tmpDir, 'jscpd-base'));
+            expect(cwd).toBe(path.join(tmpDir, 'merge-base'));
             capturedEnv = env;
             return result({ exitCode: 0, stdout: '' });
           },
@@ -3207,6 +3224,84 @@ describe('findingsAtMergeBase', () => {
       const withUnlinkedBranchNm = await captureBaselineEnv(repo, mergeBaseSha, { EXISTING_FLAG: 'keep' });
       expect(withUnlinkedBranchNm).toEqual({ EXISTING_FLAG: 'keep' });
       expect('pnpm_config_verify_deps_before_run' in (withUnlinkedBranchNm ?? {})).toBe(false);
+    });
+  });
+
+  it('CONTRACT: skips git-ignored directories when walking for node_modules while still linking ignored node_modules dirs', async () => {
+    await withTempRepo(async (repo) => {
+      writeRepoFile(repo, '.gitignore', 'node_modules\ndist/\ncache/\n');
+      writeRepoFile(repo, 'src/a.ts', 'export const a = 1;\n');
+      writeRepoFile(repo, 'packages/app/index.js', 'export const app = 1;\n');
+      // Track dist/keep.txt at merge-base so dest/dist exists in the baseline copy.
+      writeRepoFile(repo, 'dist/keep.txt', 'base\n');
+      git(repo, ['add', '-f', 'dist/keep.txt']);
+      commitAll(repo, 'base');
+      const mergeBaseSha = git(repo, ['rev-parse', 'HEAD']).trim();
+
+      git(repo, ['checkout', '-q', '-b', 'feat']);
+      // Remove tracked dist/keep.txt so dist/ is now a git-ignored directory in live checkout.
+      git(repo, ['rm', '-q', 'dist/keep.txt']);
+      commitAll(repo, 'feat');
+
+      // Ignored node_modules dirs (root + workspace) must still be recorded and linked.
+      fs.mkdirSync(path.join(repo, 'node_modules', 'root-dep'), { recursive: true });
+      writeRepoFile(repo, 'node_modules/root-dep/id.txt', 'root\n');
+      fs.mkdirSync(path.join(repo, 'packages', 'app', 'node_modules', 'app-dep'), { recursive: true });
+      writeRepoFile(repo, 'packages/app/node_modules/app-dep/id.txt', 'app\n');
+
+      // Nested node_modules inside ignored dist/ must NOT be walked or linked.
+      fs.mkdirSync(path.join(repo, 'dist', 'node_modules', 'dist-dep'), { recursive: true });
+      writeRepoFile(repo, 'dist/node_modules/dist-dep/id.txt', 'dist\n');
+      fs.mkdirSync(path.join(repo, 'cache', 'deep'), { recursive: true });
+      writeRepoFile(repo, 'cache/deep/data.txt', 'cached\n');
+
+      const repoReal = fs.realpathSync(repo);
+      const distReal = path.join(repoReal, 'dist');
+      const cacheReal = path.join(repoReal, 'cache');
+      const walkedDirs: string[] = [];
+      const realReaddirSync = fs.readdirSync.bind(fs);
+      const spy = vi.spyOn(fs, 'readdirSync').mockImplementation((...args: Parameters<typeof fs.readdirSync>) => {
+        walkedDirs.push(path.resolve(String(args[0])));
+        return realReaddirSync(...args);
+      });
+
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-base-ignored-'));
+      try {
+        let verified = false;
+        const parsed = await findingsAtMergeBase(
+          ctx({
+            cwd: repo,
+            tmpDir,
+            scope: { ...emptyScope, mergeBaseSha },
+            config: cfg({ steps: { jscpd: { command: 'fake-jscpd' } } }),
+            runCommand: async (command, cwd) => {
+              expect(command).toBe('fake-jscpd');
+              expect(fs.lstatSync(path.join(cwd, 'node_modules', 'root-dep')).isSymbolicLink()).toBe(true);
+              expect(fs.realpathSync(path.join(cwd, 'node_modules', 'root-dep'))).toBe(
+                fs.realpathSync(path.join(repo, 'node_modules', 'root-dep')),
+              );
+              expect(
+                fs.lstatSync(path.join(cwd, 'packages', 'app', 'node_modules', 'app-dep')).isSymbolicLink(),
+              ).toBe(true);
+              expect(fs.existsSync(path.join(cwd, 'dist'))).toBe(true);
+              expect(fs.existsSync(path.join(cwd, 'dist', 'node_modules'))).toBe(false);
+              verified = true;
+              return result({ exitCode: 0, stdout: '' });
+            },
+          }),
+          'jscpd',
+          'fake-jscpd',
+          parseFakeTsv,
+          relativizeFindingPaths,
+        );
+        expect(parsed).toEqual([]);
+        expect(verified).toBe(true);
+        expect(walkedDirs.some((dir) => dir === distReal || dir.startsWith(`${distReal}${path.sep}`))).toBe(false);
+        expect(walkedDirs.some((dir) => dir === cacheReal || dir.startsWith(`${cacheReal}${path.sep}`))).toBe(false);
+      } finally {
+        spy.mockRestore();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
     });
   });
 });

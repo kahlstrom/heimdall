@@ -239,6 +239,24 @@ export function listUntrackedPaths(cwd: string): Result<readonly string[]> {
 }
 
 /**
+ * Untracked, git-ignored directories as repo-relative POSIX paths (no trailing
+ * slash) from one `git ls-files` call. Ignored plain files are omitted.
+ */
+export function listIgnoredDirs(cwd: string): Result<ReadonlySet<string>> {
+  const listed = runGit(['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'], cwd);
+  if (!listed.ok) {
+    return err(listed.error);
+  }
+  const dirs = new Set<string>();
+  for (const entry of splitNul(listed.value)) {
+    if (entry.length > 1 && entry.endsWith('/')) {
+      dirs.add(entry.slice(0, -1));
+    }
+  }
+  return ok(dirs);
+}
+
+/**
  * Staged, unstaged, and untracked (not ignored) paths under `pathspec`.
  * `git status --porcelain` is used so a repo with no HEAD still lists
  * untracked and index-only files. Paths are relative to `cwd`.
@@ -411,12 +429,11 @@ function createBoundedGitRunner(
   }, timeoutMs);
 
   const interruptedOrTimedOut = (): string | undefined => {
-    // Keep existing abort and timeout error wording.
     if (abortSignal?.aborted) {
-      return `git archive ${sha} interrupted`;
+      return `materializing ${sha} interrupted`;
     }
     if (timedOut) {
-      return `git archive | tar timed out after ${timeoutMs}ms`;
+      return `materializing ${sha} timed out after ${timeoutMs}ms`;
     }
     return undefined;
   };
@@ -570,7 +587,7 @@ export async function materializeCommit(
     return err(`cannot create checkout directory ${dest}: ${errorMessage(cause)}`);
   }
   if (abortSignal?.aborted) {
-    return err(`git archive ${sha} interrupted`);
+    return err(`materializing ${sha} interrupted`);
   }
 
   const resolvedDest = path.resolve(dest);

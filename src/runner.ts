@@ -43,7 +43,7 @@ import {
   type ResolvedBaseRef,
 } from './git.js';
 import { emptyDiffWarning, formatRunPrelude, unversionedConfigWarning } from './report.js';
-import { STEPS, type StepContext } from './steps.js';
+import { STEPS, createMergeBaseSession, type StepContext } from './steps.js';
 import {
   DEFAULT_STEP_TIMEOUT_MS,
   EXIT_GATE_ERROR,
@@ -655,6 +655,13 @@ async function runGateWithHeap(
   const configCommit = locked.value.commitSha;
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'heimdall-run-'));
+  const mergeBase = createMergeBaseSession({
+    cwd: repoRoot,
+    mergeBaseSha: scope.value.mergeBaseSha,
+    tmpDir,
+    onNotes: (notes) => warnings.push(...notes),
+    ...(abortSignal !== undefined ? { abortSignal } : {}),
+  });
   // Sibling files next to the used config (knip.json, eslint config, …) are
   // referenced as `$HEIMDALL_CONFIG_DIR/...`. Knip's merge-base run uses this same env.
   // GATE_* names are still set so older configs keep working.
@@ -733,6 +740,7 @@ async function runGateWithHeap(
       scope: scope.value,
       runCommand,
       env,
+      mergeBase,
       nodeHeap: nodeHeap.state,
       ...(abortSignal !== undefined ? { abortSignal } : {}),
     };
@@ -768,6 +776,7 @@ async function runGateWithHeap(
 
     return finish();
   } finally {
+    mergeBase.dispose();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 }

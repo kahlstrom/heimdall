@@ -7,7 +7,7 @@ import {
   scanAddedSource,
   type ScanAddedSourceOptions,
 } from './line-checks.js';
-import { lineChecksStep } from './steps.js';
+import { createMergeBaseSession, lineChecksStep } from './steps.js';
 import { DEFAULT_TEST_GLOBS, type DiffScope } from './types.js';
 import { commandResult, parseTestConfig } from '../test/helpers/gate-test.js';
 
@@ -830,13 +830,15 @@ function runLineChecksStep(
   config: ReturnType<typeof parseTestConfig>,
   file: string,
 ) {
+  const scope = addedFileScope(file);
   return lineChecksStep.run({
     cwd: dir,
     tmpDir: dir,
     config,
-    scope: addedFileScope(file),
+    scope,
     runCommand: async () => commandResult(),
     env: {},
+    mergeBase: createMergeBaseSession({ cwd: dir, mergeBaseSha: scope.mergeBaseSha, tmpDir: dir }),
   });
 }
 

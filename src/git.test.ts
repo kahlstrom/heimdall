@@ -798,12 +798,12 @@ describe('materializeCommit', () => {
     );
   });
 
-  it('GUARD: stops every child and returns the same error message on abort', async () => {
+  it('CONTRACT: stops every child and returns materializing <sha> interrupted on abort', async () => {
     await withSlowGitRun(async ({ repo, sha, dest, pidFile }) => {
       const preAborted = new AbortController();
       preAborted.abort();
       const immediate = await materializeCommit(repo, sha, dest, { abortSignal: preAborted.signal });
-      expect(immediate).toEqual({ ok: false, error: `git archive ${sha} interrupted` });
+      expect(immediate).toEqual({ ok: false, error: `materializing ${sha} interrupted` });
       expect(fs.existsSync(pidFile)).toBe(false);
 
       const controller = new AbortController();
@@ -817,12 +817,12 @@ describe('materializeCommit', () => {
           expect(pids.every((pid) => isProcessAlive(pid))).toBe(true);
           controller.abort();
         },
-        expectedError: `git archive ${sha} interrupted`,
+        expectedError: `materializing ${sha} interrupted`,
       });
     });
   });
 
-  it('GUARD: stops every child and returns the same error message on timeout', async () => {
+  it('CONTRACT: stops every child and returns materializing <sha> timed out after <N>ms on timeout', async () => {
     await withSlowGitRun(async ({ repo, sha, dest, pidFile }) => {
       await assertSlowMaterializeStopsOn({
         repo,
@@ -836,7 +836,7 @@ describe('materializeCommit', () => {
           expect(pids.every((pid) => isProcessAlive(pid))).toBe(true);
           vi.advanceTimersByTime(1);
         },
-        expectedError: 'git archive | tar timed out after 1000ms',
+        expectedError: `materializing ${sha} timed out after 1000ms`,
       });
     });
   });

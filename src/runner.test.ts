@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { CONFIG_DIR_ENV, DEPRECATED_CONFIG_WARNING, LEGACY_CONFIG_DIR_ENV, TMP_ENV, LEGACY_TMP_ENV } from './config.js';
 import { formatFinding, formatReport } from './report.js';
 import { runGate } from './runner.js';
@@ -17,6 +17,37 @@ import {
 } from '../test/helpers/gate-test.js';
 import { isProcessAlive, nodeCommand, waitForFile } from '../test/helpers/process.js';
 import { addWorktree, commitAll, git, withTempRepo, writeRepoFile } from '../test/helpers/temp-repo.js';
+
+type MaterializeSpyState = {
+  calls: number;
+  failError: string | undefined;
+  reset(): void;
+};
+
+const materializeSpy = vi.hoisted((): MaterializeSpyState => ({
+  calls: 0,
+  failError: undefined,
+  reset() {
+    this.calls = 0;
+    this.failError = undefined;
+  },
+}));
+
+vi.mock('./git.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./git.js')>();
+  return {
+    ...actual,
+    materializeCommit: async (
+      ...args: Parameters<typeof actual.materializeCommit>
+    ): ReturnType<typeof actual.materializeCommit> => {
+      materializeSpy.calls += 1;
+      if (materializeSpy.failError !== undefined) {
+        return { ok: false, error: materializeSpy.failError };
+      }
+      return actual.materializeCommit(...args);
+    },
+  };
+});
 
 const PASSING_TESTS_CONFIG = { steps: { tests: { command: 'npm test' } } };
 
@@ -697,7 +728,7 @@ describe('runGate exit codes', () => {
             if (command === 'echo up') {
               return result({ exitCode: 0, stdout: 'up\n' });
             }
-            if (cwd.includes('knip-base')) {
+            if (cwd.includes('merge-base')) {
               return result({ exitCode: 0, stdout: base });
             }
             return result({ exitCode: 1, stdout: current });
@@ -707,7 +738,7 @@ describe('runGate exit codes', () => {
         expect(seen.every((shot) => shot.configDir === configDir)).toBe(true);
         expect(seen.every((shot) => shot.legacyConfigDir === configDir)).toBe(true);
         expect(seen.every((shot) => shot.tmp !== undefined && shot.tmp === shot.legacyTmp)).toBe(true);
-        expect(seen.some((shot) => shot.cwd.includes('knip-base'))).toBe(true);
+        expect(seen.some((shot) => shot.cwd.includes('merge-base'))).toBe(true);
         expectSameFile(outcome.configPath, path.join(configDir, 'heimdall.config.json'));
       }, null);
     });
@@ -1606,7 +1637,7 @@ describe('runGate node-heap', () => {
     return async (command: string, cwd: string, env: NodeJS.ProcessEnv) => {
       seen.push({ command, cwd, nodeOptions: env.NODE_OPTIONS });
       if (command === 'knip --reporter json') {
-        return cwd.includes('knip-base')
+        return cwd.includes('merge-base')
           ? result({ exitCode: 0, stdout: knipBase })
           : result({ exitCode: 1, stdout: knipCurrent });
       }
@@ -1666,7 +1697,7 @@ describe('runGate node-heap', () => {
         'knip --reporter json',
         'echo down',
       ]);
-      expect(seen.some((entry) => entry.cwd.includes('knip-base'))).toBe(true);
+      expect(seen.some((entry) => entry.cwd.includes('merge-base'))).toBe(true);
       expect(seen.every((entry) => entry.nodeOptions === '--enable-source-maps --max-old-space-size=8192')).toBe(
         true,
       );
@@ -1936,5 +1967,391 @@ describe('posixShellQuote', () => {
       encoding: 'utf8',
     });
     expect(printed).toBe('$HOME and `uname`');
+  });
+});
+
+describe('shared merge-base copy', () => {
+  const ALL_BASELINE_STEPS_CONFIG = {
+    steps: {
+      eslint: { command: 'eslint -f json' },
+      knip: { command: 'knip --reporter json' },
+      'knip-production': { command: 'knip --production --reporter json' },
+      architecture: { command: 'depcruise src --output-type json' },
+    },
+  };
+
+  function eslintPayload(cwd: string, message: string): string {
+    return JSON.stringify([
+      {
+        filePath: path.join(cwd, 'src/legacy.ts'),
+        messages: [{ line: 1, ruleId: 'no-unused-vars', message, severity: 2 }],
+      },
+    ]);
+  }
+
+  function knipPayload(name?: string): string {
+    return JSON.stringify({
+      files: [],
+      issues: name === undefined ? [] : [{ file: 'src/legacy.ts', exports: [{ name, line: 1 }] }],
+    });
+  }
+
+  function archPayload(to?: string): string {
+    return JSON.stringify({
+      summary: {
+        violations:
+          to === undefined ? [] : [{ from: 'src/legacy.ts', to, rule: { name: 'no-cycles', severity: 'error' } }],
+      },
+    });
+  }
+
+  function isBaselineCwd(cwd: string, repo: string): boolean {
+    return fs.realpathSync(cwd) !== fs.realpathSync(repo);
+  }
+
+  it('CONTRACT: materializes the merge-base at most once across eslint, knip, knip-production, and architecture and runs every baseline command in that one copy', async () => {
+    await seededRepo(async (repo) => {
+      materializeSpy.reset();
+      const baseCwds: string[] = [];
+      try {
+        const outcome = await runGate({
+          cwd: repo,
+          runCommand: async (command, cwd) => {
+            const isBase = isBaselineCwd(cwd, repo);
+            if (isBase) {
+              baseCwds.push(cwd);
+              expect(fs.existsSync(path.join(cwd, 'src/legacy.ts'))).toBe(true);
+              expect(fs.existsSync(path.join(cwd, 'src/new.ts'))).toBe(false);
+            }
+            if (command === 'eslint -f json') {
+              return result({
+                exitCode: 1,
+                stdout: eslintPayload(cwd, isBase ? 'pre-existing' : 'new eslint issue'),
+              });
+            }
+            if (command === 'knip --reporter json') {
+              return result({ exitCode: 1, stdout: knipPayload(isBase ? undefined : 'unusedHelper') });
+            }
+            if (command === 'knip --production --reporter json') {
+              return result({ exitCode: 1, stdout: knipPayload('preExistingProd') });
+            }
+            if (command === 'depcruise src --output-type json') {
+              return result({ exitCode: 1, stdout: archPayload(isBase ? undefined : 'src/forbidden.ts') });
+            }
+            return result({ exitCode: 0, stdout: '' });
+          },
+        });
+
+        expect(materializeSpy.calls).toBe(1);
+        expect(baseCwds).toHaveLength(4);
+        expect(new Set(baseCwds).size).toBe(1);
+        const sharedDir = baseCwds[0];
+        expect(sharedDir).toBeDefined();
+        if (sharedDir !== undefined) {
+          expect(fs.existsSync(sharedDir)).toBe(false);
+        }
+        expect(outcome.kind).toBe('red');
+        expect(outcome.steps.find((s) => s.name === 'eslint')?.kind).toBe('fail');
+        expect(outcome.steps.find((s) => s.name === 'knip')?.kind).toBe('fail');
+        expect(outcome.steps.find((s) => s.name === 'knip-production')?.kind).toBe('pass');
+        expect(outcome.steps.find((s) => s.name === 'architecture')?.kind).toBe('fail');
+      } finally {
+        materializeSpy.reset();
+      }
+    }, ALL_BASELINE_STEPS_CONFIG);
+  });
+
+  it('GUARD: does not materialize the merge-base when no step needs a baseline', async () => {
+    await seededRepo(async (repo) => {
+      materializeSpy.reset();
+      try {
+        const outcome = await runGate({
+          cwd: repo,
+          runCommand: async (command) => {
+            if (command === 'eslint -f json') {
+              return result({ exitCode: 0, stdout: '[]' });
+            }
+            if (command.startsWith('knip')) {
+              return result({ exitCode: 0, stdout: knipPayload() });
+            }
+            if (command.startsWith('depcruise')) {
+              return result({ exitCode: 0, stdout: archPayload() });
+            }
+            return result({ exitCode: 0, stdout: '' });
+          },
+        });
+        expect(outcome.kind).toBe('green');
+        expect(materializeSpy.calls).toBe(0);
+      } finally {
+        materializeSpy.reset();
+      }
+    }, ALL_BASELINE_STEPS_CONFIG);
+  });
+
+  it('CONTRACT: memoizes a materialize failure across baseline steps while each step still reports cannot compute <step> baseline at <sha>', async () => {
+    await seededRepo(async (repo) => {
+      const mergeBaseSha = git(repo, ['merge-base', 'main', 'HEAD']).trim();
+      materializeSpy.reset();
+      materializeSpy.failError = 'simulated materialize failure';
+      try {
+        const outcome = await runGate({
+          cwd: repo,
+          runCommand: async (command, cwd) => {
+            if (command === 'eslint -f json') {
+              return result({ exitCode: 1, stdout: eslintPayload(cwd, 'off-added-line error') });
+            }
+            if (command.startsWith('knip')) {
+              return result({ exitCode: 1, stdout: knipPayload('unusedExport') });
+            }
+            if (command.startsWith('depcruise')) {
+              return result({ exitCode: 1, stdout: archPayload('src/bad.ts') });
+            }
+            return result({ exitCode: 0, stdout: '' });
+          },
+        });
+        expect(materializeSpy.calls).toBe(1);
+        expect(outcome.kind).toBe('error');
+        for (const stepName of ['eslint', 'knip', 'knip-production', 'architecture'] as const) {
+          const step = outcome.steps.find((s) => s.name === stepName);
+          expect(step).toEqual({
+            kind: 'error',
+            name: stepName,
+            reason: `cannot compute ${stepName} baseline at ${mergeBaseSha}: simulated materialize failure`,
+          });
+        }
+      } finally {
+        materializeSpy.reset();
+      }
+    }, ALL_BASELINE_STEPS_CONFIG);
+  });
+
+  it('CONTRACT: keeps the merge-base copy alive across steps and removes it in runner finally on completion, step error, and abort', async () => {
+    const twoStepsConfig = {
+      steps: {
+        eslint: { command: 'eslint -f json' },
+        knip: { command: 'knip --reporter json' },
+      },
+    };
+
+    // 1. Normal completion: copy stays alive after eslint finishes (visible when knip starts), removed in runner finally.
+    await seededRepo(async (repo) => {
+      let baseDir: string | undefined;
+      let tmpDirSeen: string | undefined;
+      let existedWhenKnipStarted = false;
+      const outcome = await runGate({
+        cwd: repo,
+        runCommand: async (command, cwd, env) => {
+          tmpDirSeen = env[TMP_ENV];
+          if (command === 'eslint -f json') {
+            if (isBaselineCwd(cwd, repo)) {
+              baseDir = cwd;
+            }
+            return result({ exitCode: 1, stdout: eslintPayload(cwd, 'pre-existing') });
+          }
+          if (command === 'knip --reporter json') {
+            if (!isBaselineCwd(cwd, repo) && baseDir !== undefined) {
+              existedWhenKnipStarted = fs.existsSync(baseDir);
+            }
+            return result({ exitCode: 1, stdout: knipPayload('pre-existing') });
+          }
+          return result({ exitCode: 0, stdout: '' });
+        },
+      });
+      expect(outcome.kind).toBe('green');
+      expect(baseDir).toBeDefined();
+      expect(existedWhenKnipStarted).toBe(true);
+      if (baseDir !== undefined) {
+        expect(fs.existsSync(baseDir)).toBe(false);
+      }
+      if (tmpDirSeen !== undefined) {
+        expect(fs.existsSync(tmpDirSeen)).toBe(false);
+      }
+    }, twoStepsConfig);
+
+    // 2. Step crash after materialization: copy is still removed in runner finally.
+    await seededRepo(async (repo) => {
+      let baseDir: string | undefined;
+      const outcome = await runGate({
+        cwd: repo,
+        runCommand: async (command, cwd) => {
+          if (command === 'eslint -f json') {
+            if (isBaselineCwd(cwd, repo)) {
+              baseDir = cwd;
+            }
+            return result({ exitCode: 1, stdout: eslintPayload(cwd, 'pre-existing') });
+          }
+          throw new Error('step exploded');
+        },
+      });
+      expect(outcome.kind).toBe('error');
+      expect(baseDir).toBeDefined();
+      if (baseDir !== undefined) {
+        expect(fs.existsSync(baseDir)).toBe(false);
+      }
+    }, twoStepsConfig);
+
+    // 3. Abort after materialization: copy is removed in runner finally.
+    await seededRepo(async (repo) => {
+      const controller = new AbortController();
+      let baseDir: string | undefined;
+      const outcome = await runGate({
+        cwd: repo,
+        abortSignal: controller.signal,
+        runCommand: async (command, cwd) => {
+          if (command === 'eslint -f json') {
+            if (isBaselineCwd(cwd, repo)) {
+              baseDir = cwd;
+              controller.abort('SIGINT');
+            }
+            return result({ exitCode: 1, stdout: eslintPayload(cwd, 'pre-existing') });
+          }
+          return result({ exitCode: 0, stdout: '' });
+        },
+      });
+      expect(outcome.kind).toBe('error');
+      expect(baseDir).toBeDefined();
+      if (baseDir !== undefined) {
+        expect(fs.existsSync(baseDir)).toBe(false);
+      }
+    }, twoStepsConfig);
+  });
+
+  it('CONTRACT: surfaces materializeCommit submodule and LFS notes as run warnings once per run', async () => {
+    await withTempRepo(async (repo) => {
+      const config = {
+        steps: {
+          eslint: { command: 'eslint -f json' },
+          knip: { command: 'knip --reporter json' },
+        },
+      };
+      writeGateConfig(repo, config);
+      writeRepoFile(repo, 'src/legacy.ts', 'const leftover = 1;\n');
+      writeRepoFile(repo, '.gitattributes', 'assets/*.bin filter=lfs diff=lfs merge=lfs -text\n');
+      writeRepoFile(repo, 'assets/blob.bin', 'version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 1\n');
+      git(repo, [
+        '-c',
+        'filter.lfs.clean=',
+        '-c',
+        'filter.lfs.smudge=',
+        '-c',
+        'filter.lfs.process=',
+        '-c',
+        'filter.lfs.required=false',
+        'add',
+        '-A',
+      ]);
+      // Add a submodule gitlink (mode 160000) directly to the index without any network fetch.
+      const subSha = '1111111111111111111111111111111111111111';
+      git(repo, ['update-index', '--add', '--cacheinfo', `160000,${subSha},vendor/sub`]);
+      git(repo, ['-c', 'commit.gpgsign=false', 'commit', '-m', 'base with submodule and lfs']);
+      git(repo, ['checkout', '-q', '-b', 'feat']);
+      writeRepoFile(repo, 'src/new.ts', 'export const n = 1;\n');
+      git(repo, ['add', 'src/new.ts']);
+      git(repo, ['-c', 'commit.gpgsign=false', 'commit', '-m', 'feat']);
+
+      materializeSpy.reset();
+      try {
+        const outcome = await runGate({
+          cwd: repo,
+          runCommand: async (command, cwd) => {
+            if (command === 'eslint -f json') {
+              return result({ exitCode: 1, stdout: eslintPayload(cwd, 'pre-existing') });
+            }
+            if (command === 'knip --reporter json') {
+              return result({ exitCode: 1, stdout: knipPayload('pre-existing') });
+            }
+            return result({ exitCode: 0, stdout: '' });
+          },
+        });
+        expect(materializeSpy.calls).toBe(1);
+        expect(outcome.kind).toBe('green');
+        expect(outcome.warnings).toEqual([
+          '1 submodule path(s) not populated: vendor/sub',
+          '1 LFS path(s) not smudged: assets/blob.bin',
+        ]);
+        const report = formatReport(outcome);
+        expect(report).toContain('WARNING:  1 submodule path(s) not populated: vendor/sub');
+        expect(report).toContain('WARNING:  1 LFS path(s) not smudged: assets/blob.bin');
+      } finally {
+        materializeSpy.reset();
+      }
+    });
+  });
+
+  it('CONTRACT: shares node_modules once per run and sets pnpm_config_verify_deps_before_run=false on every baseline step', async () => {
+    const twoStepsConfig = {
+      steps: {
+        eslint: { command: 'eslint -f json' },
+        knip: { command: 'knip --reporter json' },
+      },
+    };
+    await withTempRepo(async (repo) => {
+      writeGateConfig(repo, twoStepsConfig);
+      writeRepoFile(repo, '.gitignore', 'node_modules\n');
+      writeRepoFile(repo, 'src/legacy.ts', 'const leftover = 1;\n');
+      writeRepoFile(repo, 'packages/app/index.js', 'export const app = 1;\n');
+      commitAll(repo, 'base');
+      git(repo, ['checkout', '-q', '-b', 'feat']);
+      writeRepoFile(repo, 'src/new.ts', 'export const n = 1;\n');
+      commitAll(repo, 'feat');
+
+      fs.mkdirSync(path.join(repo, 'node_modules', 'root-dep'), { recursive: true });
+      writeRepoFile(repo, 'node_modules/root-dep/id.txt', 'live\n');
+      fs.mkdirSync(path.join(repo, 'packages', 'app', 'node_modules', 'app-dep'), { recursive: true });
+      writeRepoFile(repo, 'packages/app/node_modules/app-dep/id.txt', 'app\n');
+
+      const packagesReal = fs.realpathSync(path.join(repo, 'packages'));
+      const rootDepReal = fs.realpathSync(path.join(repo, 'node_modules', 'root-dep'));
+      let packagesWalkCount = 0;
+      let rootDepLinkCount = 0;
+      const realReaddirSync = fs.readdirSync.bind(fs);
+      const realSymlinkSync = fs.symlinkSync.bind(fs);
+      const readdirSpy = vi.spyOn(fs, 'readdirSync').mockImplementation((...args: Parameters<typeof fs.readdirSync>) => {
+        if (path.resolve(String(args[0])) === packagesReal) {
+          packagesWalkCount += 1;
+        }
+        return realReaddirSync(...args);
+      });
+      const symlinkSpy = vi.spyOn(fs, 'symlinkSync').mockImplementation((...args: Parameters<typeof fs.symlinkSync>) => {
+        if (path.resolve(String(args[0])) === rootDepReal) {
+          rootDepLinkCount += 1;
+        }
+        return realSymlinkSync(...args);
+      });
+
+      const livePnpmFlags: Array<string | undefined> = [];
+      const basePnpmFlags: Array<string | undefined> = [];
+      try {
+        await withProcessEnv({}, async () => {
+          const outcome = await runGate({
+            cwd: repo,
+            runCommand: async (command, cwd, env) => {
+              if (isBaselineCwd(cwd, repo)) {
+                basePnpmFlags.push(env.pnpm_config_verify_deps_before_run);
+                expect(fs.lstatSync(path.join(cwd, 'node_modules', 'root-dep')).isSymbolicLink()).toBe(true);
+              } else {
+                livePnpmFlags.push(env.pnpm_config_verify_deps_before_run);
+              }
+              if (command === 'eslint -f json') {
+                return result({ exitCode: 1, stdout: eslintPayload(cwd, 'pre-existing') });
+              }
+              if (command === 'knip --reporter json') {
+                return result({ exitCode: 1, stdout: knipPayload('pre-existing') });
+              }
+              return result({ exitCode: 0, stdout: '' });
+            },
+          });
+          expect(outcome.kind).toBe('green');
+        }, ['pnpm_config_verify_deps_before_run']);
+
+        expect(packagesWalkCount).toBe(1);
+        expect(rootDepLinkCount).toBe(1);
+        expect(livePnpmFlags).toEqual([undefined, undefined]);
+        expect(basePnpmFlags).toEqual(['false', 'false']);
+      } finally {
+        readdirSpy.mockRestore();
+        symlinkSpy.mockRestore();
+      }
+    });
   });
 });
