@@ -3,7 +3,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
-  commentTextOfLine,
   runLineChecks,
   scanAddedSource,
   type ScanAddedSourceOptions,
@@ -156,13 +155,288 @@ describe('runLineChecks', () => {
   });
 });
 
-describe('commentTextOfLine', () => {
-  it('returns empty for a string that only looks like a comment', () => {
-    expect(commentTextOfLine("const s = '// eslint-disable';")).toBe('');
+describe('multi-line block comment suppressions and .mts/.cts no-silencing', () => {
+  function blockSuppressionHits(
+    source: string,
+    addedLines: ReadonlySet<number>,
+    options: Partial<ScanAddedSourceOptions> = {},
+  ) {
+    return scanAddedSource('src/a.ts', source, addedLines, {
+      testGlobs: DEFAULT_TEST_GLOBS,
+      ...options,
+    }).filter((hit) => hit.rule === 'suppression' || hit.rule === 'no-silencing');
+  }
+
+  it('CONTRACT: flags every SUPPRESSION_RE directive on an added middle line (no leading *) of a multi-line block comment', () => {
+    const cases: ReadonlyArray<{ readonly label: string; readonly lineText: string; readonly expectedMessage: string }> =
+      [
+        {
+          label: 'eslint-disable',
+          lineText: '  eslint-disable-next-line no-console',
+          expectedMessage: 'eslint-disable-next-line no-console',
+        },
+        { label: '@ts-ignore', lineText: '  @ts-ignore', expectedMessage: '@ts-ignore' },
+        {
+          label: '@ts-expect-error',
+          lineText: '  @ts-expect-error legacy',
+          expectedMessage: '@ts-expect-error legacy',
+        },
+        { label: '@ts-nocheck', lineText: '  @ts-nocheck', expectedMessage: '@ts-nocheck' },
+        {
+          label: 'secretlint-disable',
+          lineText: '  secretlint-disable-next-line',
+          expectedMessage: 'secretlint-disable',
+        },
+        { label: 'gitleaks:allow', lineText: '  gitleaks:allow', expectedMessage: 'gitleaks:allow' },
+      ];
+    for (const item of cases) {
+      const source = `/*\n  note\n${item.lineText}\n*/\nconst x = 1;\n`;
+      const hits = blockSuppressionHits(source, new Set([3]), { secrets: true });
+      expect(hits, item.label).toEqual([
+        { step: 'line-checks', file: 'src/a.ts', line: 3, rule: 'suppression', message: item.expectedMessage },
+        { step: 'line-checks', file: 'src/a.ts', line: 3, rule: 'no-silencing', message: item.expectedMessage },
+      ]);
+    }
   });
 
-  it('returns the trailing line comment', () => {
-    expect(commentTextOfLine('const x = 1; // note')).toContain('// note');
+  it('CONTRACT: flags a suppression directive on the line immediately after /*, on the closing line, and in JSDoc without *', () => {
+    const afterOpener = blockSuppressionHits('/*\neslint-disable\n*/\n', new Set([2]));
+    expect(afterOpener).toEqual([
+      { step: 'line-checks', file: 'src/a.ts', line: 2, rule: 'suppression', message: 'eslint-disable' },
+      { step: 'line-checks', file: 'src/a.ts', line: 2, rule: 'no-silencing', message: 'eslint-disable' },
+    ]);
+
+    const closingLine = blockSuppressionHits('/*\n  note\n  @ts-ignore */\nconst x = 1;\n', new Set([3]));
+    expect(closingLine).toEqual([
+      { step: 'line-checks', file: 'src/a.ts', line: 3, rule: 'suppression', message: '@ts-ignore */' },
+      { step: 'line-checks', file: 'src/a.ts', line: 3, rule: 'no-silencing', message: '@ts-ignore */' },
+    ]);
+
+    const jsdocNoStar = blockSuppressionHits('/**\n  @ts-expect-error\n*/\nconst x = 1;\n', new Set([2]));
+    expect(jsdocNoStar).toEqual([
+      { step: 'line-checks', file: 'src/a.ts', line: 2, rule: 'suppression', message: '@ts-expect-error' },
+      { step: 'line-checks', file: 'src/a.ts', line: 2, rule: 'no-silencing', message: '@ts-expect-error' },
+    ]);
+  });
+
+  it('GUARD: does not flag directives inside strings, template literals, or regex literals', () => {
+    const lines = [
+      "const a = '// eslint-disable-next-line no-console';",
+      'const b = "/* @ts-ignore */";',
+      'const c = `// @ts-expect-error`;',
+      'const d = `prefix ${x} // @ts-nocheck /* eslint-disable */`;',
+      'const e = `',
+      '  eslint-disable',
+      '`;',
+      'const f = /\\/\\/ eslint-disable/;',
+      'const g = /\\/\\* @ts-ignore \\*\\//;',
+    ];
+    const added = new Set([...lines.keys()].map((index) => index + 1));
+    expect(blockSuppressionHits(`${lines.join('\n')}\n`, added, { secrets: true })).toEqual([]);
+  });
+
+  it('CONTRACT: does not flag // or /* directives inside multi-line template literals or unescaped regex literals', () => {
+    const source = [
+      'const tpl = `',
+      '// eslint-disable',
+      '/* @ts-ignore */',
+      '`;',
+      'const re = / /* @ts-expect-error */ /;',
+    ].join('\n') + '\n';
+    expect(blockSuppressionHits(source, new Set([1, 2, 3, 4, 5]), { secrets: true })).toEqual([]);
+  });
+
+  it('GUARD: keeps existing single-line // and /* */ suppression behavior', () => {
+    const singleLine = blockSuppressionHits('// eslint-disable-next-line no-console\nconsole.log(1);\n', new Set([1]));
+    expect(singleLine).toEqual([
+      {
+        step: 'line-checks',
+        file: 'src/a.ts',
+        line: 1,
+        rule: 'suppression',
+        message: '// eslint-disable-next-line no-console',
+      },
+      {
+        step: 'line-checks',
+        file: 'src/a.ts',
+        line: 1,
+        rule: 'no-silencing',
+        message: '// eslint-disable-next-line no-console',
+      },
+    ]);
+
+    const inlineBlock = blockSuppressionHits('const x = 1; /* @ts-ignore */\n', new Set([1]));
+    expect(inlineBlock).toEqual([
+      {
+        step: 'line-checks',
+        file: 'src/a.ts',
+        line: 1,
+        rule: 'suppression',
+        message: 'const x = 1; /* @ts-ignore */',
+      },
+      {
+        step: 'line-checks',
+        file: 'src/a.ts',
+        line: 1,
+        rule: 'no-silencing',
+        message: 'const x = 1; /* @ts-ignore */',
+      },
+    ]);
+
+    const jsdocStar = blockSuppressionHits('/**\n * @ts-nocheck\n */\nconst x = 1;\n', new Set([2]));
+    expect(jsdocStar).toEqual([
+      { step: 'line-checks', file: 'src/a.ts', line: 2, rule: 'suppression', message: '* @ts-nocheck' },
+      { step: 'line-checks', file: 'src/a.ts', line: 2, rule: 'no-silencing', message: '* @ts-nocheck' },
+    ]);
+  });
+
+  it('CONTRACT: applies no-silencing to .mts and .cts files and honors allowSilencing globs', async () => {
+    await withTempFiles(
+      'gate-mts-cts-nosilence-',
+      {
+        'src/a.mts': 'void unused;\n/*\n  eslint-disable\n*/\n',
+        'src/b.cts': 'const _ignored = 1;\n/*\n  @ts-ignore\n*/\n',
+        'src/generated/a.mts': 'void unused;\n/*\n  eslint-disable\n*/\n',
+        'src/generated/b.cts': 'const _ignored = 1;\n/*\n  @ts-ignore\n*/\n',
+      },
+      async (dir) => {
+        const activeScope: DiffScope = {
+          baseRef: 'main',
+          mergeBaseSha: 'a',
+          changedFiles: new Set(['src/a.mts', 'src/b.cts']),
+          addedLines: new Map([
+            ['src/a.mts', new Set([1, 3])],
+            ['src/b.cts', new Set([1, 3])],
+          ]),
+          renamedFrom: new Map(),
+        };
+        const active = runLineChecks(dir, activeScope, { extras: false, testGlobs: DEFAULT_TEST_GLOBS });
+        expect(active.ok).toBe(true);
+        if (active.ok) {
+          expect(active.value).toEqual([
+            { step: 'line-checks', file: 'src/a.mts', line: 3, rule: 'no-silencing', message: 'eslint-disable' },
+            { step: 'line-checks', file: 'src/a.mts', line: 1, rule: 'no-silencing', message: 'void unused;' },
+            { step: 'line-checks', file: 'src/b.cts', line: 3, rule: 'no-silencing', message: '@ts-ignore' },
+            { step: 'line-checks', file: 'src/b.cts', line: 1, rule: 'no-silencing', message: '_ignored' },
+          ]);
+        }
+
+        const exemptScope: DiffScope = {
+          baseRef: 'main',
+          mergeBaseSha: 'a',
+          changedFiles: new Set(['src/generated/a.mts', 'src/generated/b.cts']),
+          addedLines: new Map([
+            ['src/generated/a.mts', new Set([1, 3])],
+            ['src/generated/b.cts', new Set([1, 3])],
+          ]),
+          renamedFrom: new Map(),
+        };
+        const exempt = runLineChecks(dir, exemptScope, {
+          extras: false,
+          allowSilencing: ['src/generated/**'],
+          testGlobs: DEFAULT_TEST_GLOBS,
+        });
+        expect(exempt).toEqual({ ok: true, value: [] });
+      },
+    );
+  });
+
+  it('CONTRACT: redacts secret-scanner suppression lines inside multi-line block comments to the kind only', () => {
+    const secret = 'fake-block-secret-do-not-print-42';
+    const cases: ReadonlyArray<{
+      readonly label: string;
+      readonly source: string;
+      readonly line: number;
+      readonly secrets: boolean;
+      readonly expectedKind: string;
+    }> = [
+      {
+        label: 'secretlint-disable middle line',
+        source: `/*\n  const token = '${secret}'; secretlint-disable-line\n*/\n`,
+        line: 2,
+        secrets: true,
+        expectedKind: 'secretlint-disable',
+      },
+      {
+        label: 'gitleaks:allow middle line',
+        source: `/*\n  const token = '${secret}'; gitleaks:allow\n*/\n`,
+        line: 2,
+        secrets: true,
+        expectedKind: 'gitleaks:allow',
+      },
+      {
+        label: 'mixed eslint-disable and gitleaks:allow with secrets off',
+        source: `/*\n  const token = '${secret}'; eslint-disable gitleaks:allow\n*/\n`,
+        line: 2,
+        secrets: false,
+        expectedKind: 'eslint-disable',
+      },
+      {
+        label: 'closing line with secret outside comment',
+        source: `/*\n  note\n  gitleaks:allow */ const token = '${secret}';\n`,
+        line: 3,
+        secrets: true,
+        expectedKind: 'gitleaks:allow',
+      },
+    ];
+    for (const item of cases) {
+      const hits = blockSuppressionHits(item.source, new Set([item.line]), { secrets: item.secrets });
+      expect(hits, item.label).toEqual([
+        { step: 'line-checks', file: 'src/a.ts', line: item.line, rule: 'suppression', message: item.expectedKind },
+        { step: 'line-checks', file: 'src/a.ts', line: item.line, rule: 'no-silencing', message: item.expectedKind },
+      ]);
+      expect(hits.every((hit) => !hit.message.includes(secret)), item.label).toBe(true);
+    }
+  });
+
+  it('GUARD: reports only added lines and does not flag an untouched directive inside a newly opened block comment', () => {
+    const source = '/*\n  eslint-disable\n * @ts-ignore\n*/\nconst x = 1;\n';
+    expect(blockSuppressionHits(source, new Set([1]))).toEqual([]);
+    expect(blockSuppressionHits(source, new Set([1, 4]))).toEqual([]);
+    expect(blockSuppressionHits(source, new Set([5]))).toEqual([]);
+  });
+
+  it('GUARD: preserves commentPatterns matching, redaction, and string ignoring when extras and noSilencing are off', () => {
+    const pattern = new RegExp('FIXME:\\s*\\w+');
+    const options: ScanAddedSourceOptions = {
+      extras: false,
+      noSilencing: false,
+      testImports: false,
+      testEnv: false,
+      testGlobs: DEFAULT_TEST_GLOBS,
+      commentPatterns: [pattern],
+    };
+
+    const matched = scanAddedSource('src/a.ts', 'const x = 1; // FIXME: clean up   \n', new Set([1]), options);
+    expect(matched).toEqual([
+      {
+        step: 'line-checks',
+        file: 'src/a.ts',
+        line: 1,
+        rule: 'comment-pattern',
+        message: 'matches /FIXME:\\s*\\w+/: // FIXME: clean up',
+      },
+    ]);
+
+    const redacted = scanAddedSource(
+      'src/a.ts',
+      "const token = 'secret-cp'; // gitleaks:allow FIXME: clean up\n",
+      new Set([1]),
+      options,
+    );
+    expect(redacted).toEqual([
+      {
+        step: 'line-checks',
+        file: 'src/a.ts',
+        line: 1,
+        rule: 'comment-pattern',
+        message: 'matches /FIXME:\\s*\\w+/',
+      },
+    ]);
+
+    expect(
+      scanAddedSource('src/a.ts', "// FIXME: old\nconst s = '// FIXME: string';\n", new Set([2]), options),
+    ).toEqual([]);
   });
 });
 
@@ -211,18 +485,11 @@ describe('no-silencing', () => {
     expect(lodash.filter((hit) => hit.rule === 'no-silencing')).toEqual([]);
   });
 
-  it('does not scan .mts files and honors allowSilencing globs', () => {
+  it('honors allowSilencing globs', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-nosilence-'));
     try {
       fs.mkdirSync(path.join(dir, 'src/generated'), { recursive: true });
-      fs.writeFileSync(path.join(dir, 'src/a.mts'), 'void unused;\n');
       fs.writeFileSync(path.join(dir, 'src/generated/a.ts'), 'void unused;\n');
-      const mtsScope = addedFileScope('src/a.mts');
-      const mtsHits = runLineChecks(dir, mtsScope, { extras: false, testGlobs: DEFAULT_TEST_GLOBS });
-      expect(mtsHits.ok).toBe(true);
-      if (mtsHits.ok) {
-        expect(mtsHits.value).toEqual([]);
-      }
       const genScope = addedFileScope('src/generated/a.ts');
       const skipped = runLineChecks(dir, genScope, {
         extras: false,
@@ -444,7 +711,7 @@ describe('commentPatterns', () => {
       };
       const result = runLineChecks(dir, scope, {
         extras: false,
-        allowSilencing: ['**/*.test.ts'],
+        allowSilencing: ['**/*.test.ts', '**/*.mts'],
         testGlobs: DEFAULT_TEST_GLOBS,
         commentPatterns: [new RegExp('WORKAROUND')],
       });
@@ -469,6 +736,7 @@ describe('commentPatterns', () => {
       }
       const empty = runLineChecks(dir, addedFileScope('src/missing.test.mts'), {
         extras: false,
+        allowSilencing: ['**/*.test.mts'],
         testGlobs: DEFAULT_TEST_GLOBS,
         commentPatterns: [],
       });

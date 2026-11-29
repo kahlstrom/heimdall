@@ -54,8 +54,8 @@ export type StepName = (typeof STEP_NAMES)[number];
 /** Source files the gate parses as JS/TS (line-checks, flake file ids). */
 export const SOURCE_FILE_EXT_RE = /\.(?:tsx?|jsx?|mjs|cjs|mts|cts)$/i;
 
-/** JS/TS files the no-silencing check scans. `.mts` / `.cts` are not included. */
-export const NO_SILENCING_FILE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs)$/i;
+/** JS/TS files the no-silencing check scans. */
+export const NO_SILENCING_FILE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs|mts|cts)$/i;
 
 /** Stringify an unknown catch value without leaking a non-Error object tree. */
 export function errorMessage(cause: unknown): string {

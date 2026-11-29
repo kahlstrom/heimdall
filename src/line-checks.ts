@@ -18,7 +18,7 @@ import {
   type Result,
 } from './types.js';
 
-const SUPPRESSION_RE = /eslint-disable|@ts-ignore|@ts-expect-error|@ts-nocheck|secretlint-disable|gitleaks:allow/;
+const SUPPRESSION_RE = /eslint-disable|@ts-ignore|@ts-expect-error|@ts-nocheck|secretlint-disable|gitleaks:allow/g;
 const SECRET_SUPPRESSION_KINDS = new Set(['secretlint-disable', 'gitleaks:allow']);
 
 const TEST_FRAMEWORK_PACKAGES = [
@@ -88,15 +88,23 @@ export type LineCheckOptions = {
   readonly commentPatterns?: readonly RegExp[];
 };
 
-function commentSuppressions(commentText: string): {
+function commentSuppressions(commentSlices: readonly string[]): {
   readonly secretKind: string | undefined;
   readonly otherKind: string | undefined;
 } {
-  const kinds = [...commentText.matchAll(new RegExp(SUPPRESSION_RE, 'g'))].map((match) => match[0]);
-  return {
-    secretKind: kinds.find((kind) => SECRET_SUPPRESSION_KINDS.has(kind)),
-    otherKind: kinds.find((kind) => !SECRET_SUPPRESSION_KINDS.has(kind)),
-  };
+  let secretKind: string | undefined;
+  let otherKind: string | undefined;
+  for (const slice of commentSlices) {
+    for (const match of slice.matchAll(SUPPRESSION_RE)) {
+      const kind = match[0];
+      if (SECRET_SUPPRESSION_KINDS.has(kind)) {
+        secretKind ??= kind;
+      } else {
+        otherKind ??= kind;
+      }
+    }
+  }
+  return { secretKind, otherKind };
 }
 
 function suppressionMessage(kind: string, line: string, redact: boolean): string {
@@ -105,12 +113,13 @@ function suppressionMessage(kind: string, line: string, redact: boolean): string
 }
 
 function scriptKindForPath(filePath: string): ts.ScriptKind | undefined {
-  if (filePath.endsWith('.tsx')) return ts.ScriptKind.TSX;
-  if (filePath.endsWith('.ts') || filePath.endsWith('.mts') || filePath.endsWith('.cts')) {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith('.tsx')) return ts.ScriptKind.TSX;
+  if (lower.endsWith('.ts') || lower.endsWith('.mts') || lower.endsWith('.cts')) {
     return ts.ScriptKind.TS;
   }
-  if (filePath.endsWith('.jsx')) return ts.ScriptKind.JSX;
-  if (filePath.endsWith('.js') || filePath.endsWith('.mjs') || filePath.endsWith('.cjs')) {
+  if (lower.endsWith('.jsx')) return ts.ScriptKind.JSX;
+  if (lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.cjs')) {
     return ts.ScriptKind.JS;
   }
   return undefined;
@@ -149,44 +158,136 @@ function firstAddedLineInNode(sourceFile: ts.SourceFile, node: ts.Node, addedLin
   return 0;
 }
 
+function computeLineStarts(sourceText: string): readonly number[] {
+  const starts: number[] = [0];
+  for (let index = 0; index < sourceText.length; index += 1) {
+    if (sourceText.charCodeAt(index) === 10) {
+      starts.push(index + 1);
+    }
+  }
+  return starts;
+}
+
+function lineOfPosition(lineStarts: readonly number[], pos: number): number {
+  let low = 0;
+  let high = lineStarts.length - 1;
+  while (low < high) {
+    const mid = (low + high + 1) >> 1;
+    if ((lineStarts[mid] ?? 0) <= pos) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return low + 1;
+}
+
+function lineSliceEnd(
+  sourceText: string,
+  lineStarts: readonly number[],
+  lineNumber: number,
+  lineStart: number,
+): number {
+  const nextStart = lineStarts[lineNumber];
+  let end = nextStart !== undefined ? nextStart - 1 : sourceText.length;
+  if (end > lineStart && sourceText.charCodeAt(end - 1) === 13) {
+    end -= 1;
+  }
+  return end;
+}
+
 /**
- * Plain-text comment slice of a line. Quote-aware so `'// token'` in a string
- * is not treated as a comment.
+ * Map each added 1-based line number to the comment slices covering that line,
+ * derived from the TypeScript AST's trivia gaps via `ts.createScanner`.
+ * Strings, template literals, regex literals, and JSX text are leaf tokens, so
+ * they are never scanned as comments.
  */
-export function commentTextOfLine(line: string): string {
-  const trimmed = line.trim();
-  if (trimmed.startsWith('//') || trimmed.startsWith('/*') || trimmed.startsWith('*')) {
-    return trimmed;
+function commentsByAddedLine(
+  sourceFile: ts.SourceFile,
+  sourceText: string,
+  addedLines: ReadonlySet<number>,
+): ReadonlyMap<number, readonly string[]> {
+  const byLine = new Map<number, string[]>();
+  if (addedLines.size === 0) {
+    return byLine;
   }
-  let inSingle = false;
-  let inDouble = false;
-  let inTick = false;
-  for (let index = 0; index < line.length; index += 1) {
-    const ch = line.charAt(index);
-    const next = line.charAt(index + 1);
-    if ((inSingle || inDouble || inTick) && ch === '\\') {
-      index += 1;
-      continue;
+  const lineStarts = computeLineStarts(sourceText);
+  const scanner = ts.createScanner(ts.ScriptTarget.Latest, false, ts.LanguageVariant.Standard);
+  let cursor = 0;
+
+  const recordComment = (pos: number, end: number): void => {
+    if (end <= pos) {
+      return;
     }
-    if (inSingle) {
-      if (ch === "'") inSingle = false;
-      continue;
+    const startLine = lineOfPosition(lineStarts, pos);
+    const endLine = lineOfPosition(lineStarts, end - 1);
+    for (let lineNumber = startLine; lineNumber <= endLine; lineNumber += 1) {
+      if (!addedLines.has(lineNumber)) {
+        continue;
+      }
+      const lineStart = lineStarts[lineNumber - 1] ?? sourceText.length;
+      const lineEnd = lineSliceEnd(sourceText, lineStarts, lineNumber, lineStart);
+      const sliceStart = Math.max(pos, lineStart);
+      const sliceEnd = Math.min(end, lineEnd);
+      if (sliceEnd <= sliceStart) {
+        continue;
+      }
+      const slice = sourceText.slice(sliceStart, sliceEnd);
+      const existing = byLine.get(lineNumber);
+      if (existing !== undefined) {
+        existing.push(slice);
+      } else {
+        byLine.set(lineNumber, [slice]);
+      }
     }
-    if (inDouble) {
-      if (ch === '"') inDouble = false;
-      continue;
+  };
+
+  const scanTrivia = (from: number, to: number): void => {
+    if (from >= to) {
+      return;
     }
-    if (inTick) {
-      if (ch === '`') inTick = false;
-      continue;
+    scanner.setText(sourceText, from, to - from);
+    while (true) {
+      const token = scanner.scan();
+      if (token === ts.SyntaxKind.EndOfFileToken) {
+        break;
+      }
+      if (
+        token === ts.SyntaxKind.SingleLineCommentTrivia ||
+        token === ts.SyntaxKind.MultiLineCommentTrivia
+      ) {
+        recordComment(scanner.getTokenPos(), scanner.getTextPos());
+      }
     }
-    if (ch === '/' && next === '/') return line.slice(index);
-    if (ch === '/' && next === '*') return line.slice(index);
-    if (ch === "'") inSingle = true;
-    else if (ch === '"') inDouble = true;
-    else if (ch === '`') inTick = true;
+    cursor = Math.max(cursor, to);
+  };
+
+  const visit = (node: ts.Node): void => {
+    if (node.kind === ts.SyntaxKind.JSDoc) {
+      return;
+    }
+    const children = node.getChildren(sourceFile);
+    if (children.length === 0) {
+      if (node.kind === ts.SyntaxKind.SyntaxList || node.pos === node.end) {
+        return;
+      }
+      const start = node.getStart(sourceFile, false);
+      if (start > cursor) {
+        scanTrivia(cursor, start);
+      }
+      cursor = Math.max(cursor, node.end);
+      return;
+    }
+    for (const child of children) {
+      visit(child);
+    }
+  };
+
+  visit(sourceFile);
+  if (cursor < sourceText.length) {
+    scanTrivia(cursor, sourceText.length);
   }
-  return '';
+  return byLine;
 }
 
 function push(
@@ -515,38 +616,9 @@ export function scanAddedSource(
   const secrets = options.secrets === true;
   const commentPatterns = options.commentPatterns ?? [];
   const hits: Finding[] = [];
-  const sourceLines = sourceText.split('\n');
-  for (const lineNumber of addedLines) {
-    const line = sourceLines[lineNumber - 1] ?? '';
-    const commentText = commentTextOfLine(line);
-    if (commentText === '') {
-      continue;
-    }
-    const { secretKind, otherKind } = commentSuppressions(commentText);
-    const redactLine = secretKind !== undefined;
-    const suppression = (secrets ? secretKind : undefined) ?? otherKind;
-    if (suppression !== undefined) {
-      const message = suppressionMessage(suppression, line, redactLine);
-      if (extras) {
-        push(hits, filePath, lineNumber, 'suppression', message);
-      }
-      if (noSilencing) {
-        push(hits, filePath, lineNumber, 'no-silencing', message);
-      }
-    }
-    const matchedPattern = commentPatterns.find((pattern) => commentText.search(pattern) !== -1);
-    if (matchedPattern !== undefined) {
-      push(
-        hits,
-        filePath,
-        lineNumber,
-        'comment-pattern',
-        commentPatternMessage(matchedPattern, commentText, redactLine),
-      );
-    }
-  }
-
-  if (!extras && !noSilencing && !testImports && !testEnv) {
+  const needsComments = extras || noSilencing || commentPatterns.length > 0;
+  const needsAst = extras || noSilencing || testImports || testEnv;
+  if (!needsComments && !needsAst) {
     return hits;
   }
 
@@ -555,6 +627,47 @@ export function scanAddedSource(
     return hits;
   }
   const sourceFile = ts.createSourceFile(filePath, sourceText, ts.ScriptTarget.Latest, true, kind);
+
+  if (needsComments) {
+    const sourceLines = sourceText.split('\n');
+    const commentsByLine = commentsByAddedLine(sourceFile, sourceText, addedLines);
+    for (const lineNumber of addedLines) {
+      const commentSlices = commentsByLine.get(lineNumber);
+      if (commentSlices === undefined) {
+        continue;
+      }
+      const line = sourceLines[lineNumber - 1] ?? '';
+      const { secretKind, otherKind } = commentSuppressions(commentSlices);
+      const redactLine = secretKind !== undefined;
+      const suppression = (secrets ? secretKind : undefined) ?? otherKind;
+      if (suppression !== undefined) {
+        const message = suppressionMessage(suppression, line, redactLine);
+        if (extras) {
+          push(hits, filePath, lineNumber, 'suppression', message);
+        }
+        if (noSilencing) {
+          push(hits, filePath, lineNumber, 'no-silencing', message);
+        }
+      }
+      for (const pattern of commentPatterns) {
+        const matchedSlice = commentSlices.find((slice) => slice.search(pattern) !== -1);
+        if (matchedSlice !== undefined) {
+          push(
+            hits,
+            filePath,
+            lineNumber,
+            'comment-pattern',
+            commentPatternMessage(pattern, matchedSlice, redactLine),
+          );
+          break;
+        }
+      }
+    }
+  }
+
+  if (!needsAst) {
+    return hits;
+  }
   const visit = (node: ts.Node): void => {
     const line = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
     const onAdded = addedLines.has(line);

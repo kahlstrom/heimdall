@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Derive JS/TS comment ranges in `line-checks` from the TypeScript parser and
+  scanner instead of per-line prefix heuristics so suppression directives
+  (`eslint-disable`, `@ts-ignore`, `@ts-expect-error`, `@ts-nocheck`,
+  `secretlint-disable`, and `gitleaks:allow`) on added lines inside multi-line
+  block comments without a leading `*` (including the line right after `/*`)
+  are caught with the same `suppression` / `no-silencing` rules and
+  secret-kind redaction, while directives in strings, template literals, regex
+  literals, and untouched lines remain ignored.
+- Include `.mts` and `.cts` files in the `no-silencing` rule
+  (`NO_SILENCING_FILE_EXT_RE`), continuing to honor `allowSilencing` globs.
 - Restrict `tests` flake excusal so a flake-listed failure can excuse only a
   clean exit-1 test failure with no signal, no coverage-threshold failure
   message (Vitest/Jest), and no unquoted `;` or `||` shell command chain.
