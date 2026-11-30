@@ -50,6 +50,7 @@ export type CommandStepName = (typeof COMMAND_STEP_NAMES)[number];
 
 export const STEP_NAMES = [...COMMAND_STEP_NAMES, 'line-checks'] as const;
 export type StepName = (typeof STEP_NAMES)[number];
+export type CustomStepName = `custom:${string}`;
 
 /** Source files the gate parses as JS/TS (line-checks, flake file ids). */
 export const SOURCE_FILE_EXT_RE = /\.(?:tsx?|jsx?|mjs|cjs|mts|cts)$/i;
@@ -62,8 +63,8 @@ export function errorMessage(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
 }
 
-/** Configurable steps plus synthetic config-change, config-uncommitted, and protected-path checks. */
-type FindingStepName = StepName | 'config' | 'protected-path';
+/** Configurable steps plus custom checks and synthetic config / protected-path checks. */
+type FindingStepName = StepName | 'custom' | 'config' | 'protected-path';
 
 export type Finding = {
   readonly file: string;
@@ -164,15 +165,19 @@ export type StepCrash = {
 };
 
 export type StepResult =
-  | { readonly kind: 'pass'; readonly name: StepName; readonly excused?: readonly string[] }
-  | { readonly kind: 'fail'; readonly name: FindingStepName; readonly findings: readonly Finding[] }
+  | { readonly kind: 'pass'; readonly name: StepName | CustomStepName; readonly excused?: readonly string[] }
+  | {
+      readonly kind: 'fail';
+      readonly name: StepName | CustomStepName | 'config' | 'protected-path';
+      readonly findings: readonly Finding[];
+    }
   | {
       readonly kind: 'error';
-      readonly name: StepName | 'setup' | 'teardown';
+      readonly name: StepName | CustomStepName | 'setup' | 'teardown';
       readonly reason: string;
       readonly crash?: StepCrash;
     }
-  | { readonly kind: 'skipped'; readonly name: StepName; readonly reason: string };
+  | { readonly kind: 'skipped'; readonly name: StepName | CustomStepName; readonly reason: string };
 
 type OutcomeScope = {
   readonly baseSha?: string;

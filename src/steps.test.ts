@@ -8,6 +8,7 @@ import {
   STEPS,
   architectureStep,
   createMergeBaseSession,
+  customCheckStep,
   eslintStep,
   findingsAtMergeBase,
   jscpdStep,
@@ -3752,6 +3753,461 @@ describe('crash classification across steps', () => {
         fs.rmSync(tmpDir, { recursive: true, force: true });
       }
     });
+  });
+});
+
+describe('customCheckStep', () => {
+  it('GUARD: keeps built-in STEPS list and built-in step execution unchanged', async () => {
+    expect(STEPS.map((step) => step.name)).toEqual([
+      'typecheck',
+      'tests',
+      'eslint',
+      'knip',
+      'knip-production',
+      'jscpd',
+      'secrets',
+      'architecture',
+      'line-checks',
+    ]);
+    expect(STEPS.some((step) => step.name.startsWith('custom:'))).toBe(false);
+
+    const passed = await typecheckStep.run(
+      ctx({
+        config: cfg({ steps: { typecheck: { command: 'npx tsc --noEmit' } } }),
+        runCommand: async () => result({ exitCode: 0 }),
+      }),
+    );
+    expect(passed).toEqual({ kind: 'pass', name: 'typecheck' });
+
+    const missing = await typecheckStep.run(
+      ctx({
+        config: cfg({ steps: { typecheck: { command: 'npx tsc --noEmit' } } }),
+        runCommand: async () => result({ exitCode: 127 }),
+      }),
+    );
+    expect(missing).toEqual({
+      kind: 'error',
+      name: 'typecheck',
+      reason: 'typecheck: command not found (exit 127); install the tool or fix steps.typecheck.command',
+    });
+  });
+
+  it('CONTRACT: runs command at repo root with ctx.env, timeoutMs, and abortSignal, passes on exit 0, and skips when disabled', async () => {
+    const check = {
+      name: 'port-check',
+      command: 'node scripts/check-ports.js',
+      timeoutMs: 12_500,
+      enabled: true,
+    } as const;
+    const step = customCheckStep(check);
+    const config = cfg({ steps: { custom: [check] } });
+
+    expect(step.name).toBe('custom:port-check');
+    expect(step.scopeToDiff).toBe(false);
+    expect(step.isEnabled(config)).toBe(true);
+
+    const abortController = new AbortController();
+    const env: NodeJS.ProcessEnv = { ...process.env, CUSTOM_MARKER: 'ok' };
+    let seenCall:
+      | {
+          command: string;
+          cwd: string;
+          env: NodeJS.ProcessEnv;
+          timeoutMs: number | undefined;
+          signal: AbortSignal | undefined;
+        }
+      | undefined;
+
+    const outcome = await step.run(
+      ctx({
+        cwd: STEP_FILES,
+        env,
+        config,
+        abortSignal: abortController.signal,
+        runCommand: async (command, cwd, passedEnv, options) => {
+          seenCall = {
+            command,
+            cwd,
+            env: passedEnv,
+            timeoutMs: options?.timeoutMs,
+            signal: options?.signal,
+          };
+          return result({ exitCode: 0, stdout: 'all good\n' });
+        },
+      }),
+    );
+
+    expect(outcome).toEqual({ kind: 'pass', name: 'custom:port-check' });
+    expect(seenCall).toEqual({
+      command: 'node scripts/check-ports.js',
+      cwd: STEP_FILES,
+      env,
+      timeoutMs: 12_500,
+      signal: abortController.signal,
+    });
+
+    const disabledCheck = {
+      name: 'disabled-check',
+      command: 'echo should-not-run',
+      timeoutMs: 5_000,
+      enabled: false,
+    } as const;
+    const disabledStep = customCheckStep(disabledCheck);
+    const runSpy = vi.fn(async () => result({ exitCode: 0 }));
+    expect(disabledStep.isEnabled(config)).toBe(false);
+    const skipped = await disabledStep.run(ctx({ config, runCommand: runSpy }));
+    expect(skipped).toEqual({ kind: 'skipped', name: 'custom:disabled-check', reason: 'disabled' });
+    expect(runSpy).not.toHaveBeenCalled();
+  });
+
+  it('CONTRACT: returns RED with one custom finding for combined, stdout-only, stderr-only, and empty failures', async () => {
+    const check = {
+      name: 'ports',
+      command: './check-ports.sh',
+      timeoutMs: 30_000,
+      enabled: true,
+    } as const;
+    const step = customCheckStep(check);
+    const config = cfg({ steps: { custom: [check] } });
+
+    const combined = await step.run(
+      ctx({
+        config,
+        runCommand: async () => result({ exitCode: 2, stdout: 'checking listeners', stderr: 'port 4179 busy' }),
+      }),
+    );
+    expect(combined.kind).toBe('fail');
+    if (combined.kind === 'fail') {
+      expect(combined.name).toBe('custom:ports');
+      expect(combined.findings).toHaveLength(1);
+      expect(combined.findings[0]?.step).toBe('custom');
+      expect(combined.findings[0]?.rule).toBe('custom:ports');
+      expect(combined.findings.map(formatFinding)).toEqual([
+        '[custom:ports] exit 2: ./check-ports.sh\n  checking listeners\n  port 4179 busy',
+      ]);
+    }
+
+    const stdoutOnly = await step.run(
+      ctx({
+        config,
+        runCommand: async () => result({ exitCode: 1, stdout: 'stdout failure line\n', stderr: '' }),
+      }),
+    );
+    expect(stdoutOnly.kind).toBe('fail');
+    if (stdoutOnly.kind === 'fail') {
+      expect(stdoutOnly.findings).toHaveLength(1);
+      expect(stdoutOnly.findings.map(formatFinding)).toEqual([
+        '[custom:ports] exit 1: ./check-ports.sh\n  stdout failure line',
+      ]);
+    }
+
+    const stderrOnly = await step.run(
+      ctx({
+        config,
+        runCommand: async () => result({ exitCode: 1, stdout: '', stderr: 'stderr failure line\n' }),
+      }),
+    );
+    expect(stderrOnly.kind).toBe('fail');
+    if (stderrOnly.kind === 'fail') {
+      expect(stderrOnly.findings).toHaveLength(1);
+      expect(stderrOnly.findings.map(formatFinding)).toEqual([
+        '[custom:ports] exit 1: ./check-ports.sh\n  stderr failure line',
+      ]);
+    }
+
+    const empty = await step.run(
+      ctx({
+        config,
+        runCommand: async () => result({ exitCode: 1, stdout: '', stderr: '' }),
+      }),
+    );
+    expect(empty.kind).toBe('fail');
+    if (empty.kind === 'fail') {
+      expect(empty.findings.map(formatFinding)).toEqual(['[custom:ports] exit 1: ./check-ports.sh\n  (no output)']);
+    }
+
+    const ansiBlank = await step.run(
+      ctx({
+        config,
+        runCommand: async () => result({ exitCode: 1, stdout: '\u001b[31m   \u001b[0m\r\n\r\n', stderr: '' }),
+      }),
+    );
+    expect(ansiBlank.kind).toBe('fail');
+    if (ansiBlank.kind === 'fail') {
+      expect(ansiBlank.findings.map(formatFinding)).toEqual([
+        '[custom:ports] exit 1: ./check-ports.sh\n  (no output)',
+      ]);
+    }
+  });
+
+  it('CONTRACT: strips ANSI, normalizes CRLF, drops trailing blank lines, cuts lines at 400 chars, and trims to last 40 lines or 4000 chars', async () => {
+    const check = {
+      name: 'schema-sync',
+      command: 'npm run check:schema',
+      timeoutMs: 30_000,
+      enabled: true,
+    } as const;
+    const step = customCheckStep(check);
+    const config = cfg({ steps: { custom: [check] } });
+
+    const ansiAndCrlf = await step.run(
+      ctx({
+        config,
+        runCommand: async () =>
+          result({
+            exitCode: 1,
+            stdout: '\u001b[31mERROR\u001b[0m: mismatch\r\n\r\n  details\r\n   \r\n\r\n',
+          }),
+      }),
+    );
+    expect(ansiAndCrlf.kind).toBe('fail');
+    if (ansiAndCrlf.kind === 'fail') {
+      expect(ansiAndCrlf.findings.map(formatFinding)).toEqual([
+        '[custom:schema-sync] exit 1: npm run check:schema\n  ERROR: mismatch\n\n    details',
+      ]);
+    }
+
+    const exact400 = 'x'.repeat(400);
+    const long450 = `${'a'.repeat(397)}TAIL_SHOULD_BE_CUT${'b'.repeat(40)}`;
+    const lineCut = await step.run(
+      ctx({
+        config,
+        runCommand: async () => result({ exitCode: 1, stdout: `${exact400}\n${long450}\n` }),
+      }),
+    );
+    expect(lineCut.kind).toBe('fail');
+    if (lineCut.kind === 'fail') {
+      const rendered = lineCut.findings.map(formatFinding)[0] ?? '';
+      const renderedLines = rendered.split('\n');
+      expect(renderedLines).toEqual([
+        '[custom:schema-sync] exit 1: npm run check:schema',
+        `  ${exact400}`,
+        `  ${'a'.repeat(397)}...`,
+      ]);
+      expect(renderedLines[1]?.slice(2).length).toBe(400);
+      expect(renderedLines[2]?.slice(2).length).toBe(400);
+      expect(rendered).not.toContain('TAIL_SHOULD_BE_CUT');
+      expect(rendered).not.toContain('(showing last');
+    }
+
+    const numberedLines = (count: number, render: (lineNumber: number) => string): string => {
+      const out: string[] = [];
+      for (let lineNumber = 1; lineNumber <= count; lineNumber += 1) {
+        out.push(render(lineNumber));
+      }
+      return out.join('\n');
+    };
+
+    const fiftyLines = numberedLines(50, (lineNumber) => `line-${lineNumber}`);
+    const trimmedByLines = await step.run(
+      ctx({
+        config,
+        runCommand: async () => result({ exitCode: 1, stdout: `${fiftyLines}\n\n` }),
+      }),
+    );
+    expect(trimmedByLines.kind).toBe('fail');
+    if (trimmedByLines.kind === 'fail') {
+      const rendered = trimmedByLines.findings.map(formatFinding)[0] ?? '';
+      const renderedLines = rendered.split('\n');
+      expect(renderedLines[0]).toBe('[custom:schema-sync] exit 1: npm run check:schema');
+      expect(renderedLines[1]).toBe('  (showing last 40 of 50 lines)');
+      expect(renderedLines).toHaveLength(42);
+      expect(renderedLines[2]).toBe('  line-11');
+      expect(renderedLines[41]).toBe('  line-50');
+      expect(rendered).not.toContain('  line-10\n');
+    }
+
+    const exact40Lines = numberedLines(40, (lineNumber) => `row-${lineNumber}`);
+    const notTrimmedAt40 = await step.run(
+      ctx({
+        config,
+        runCommand: async () => result({ exitCode: 1, stdout: exact40Lines }),
+      }),
+    );
+    expect(notTrimmedAt40.kind).toBe('fail');
+    if (notTrimmedAt40.kind === 'fail') {
+      const rendered = notTrimmedAt40.findings.map(formatFinding)[0] ?? '';
+      expect(rendered).not.toContain('(showing last');
+      expect(rendered.split('\n')).toHaveLength(41);
+    }
+
+    // 30 lines * 200 chars each = 6,029 chars (> 4,000), so char cap keeps 19 lines (19*200 + 18 = 3,818 <= 4,000).
+    const thirtyWideLines = numberedLines(30, (lineNumber) => {
+      const prefix = `L${String(lineNumber).padStart(2, '0')}:`;
+      return `${prefix}${'z'.repeat(200 - prefix.length)}`;
+    });
+    const trimmedByChars = await step.run(
+      ctx({
+        config,
+        runCommand: async () => result({ exitCode: 1, stdout: thirtyWideLines }),
+      }),
+    );
+    expect(trimmedByChars.kind).toBe('fail');
+    if (trimmedByChars.kind === 'fail') {
+      const rendered = trimmedByChars.findings.map(formatFinding)[0] ?? '';
+      const renderedLines = rendered.split('\n');
+      expect(renderedLines[1]).toBe('  (showing last 19 of 30 lines)');
+      expect(renderedLines).toHaveLength(21);
+      expect(renderedLines[2]?.startsWith('  L12:')).toBe(true);
+      expect(renderedLines[20]?.startsWith('  L30:')).toBe(true);
+      const bodyChars = renderedLines
+        .slice(2)
+        .map((line) => line.slice(2))
+        .join('\n').length;
+      expect(bodyChars).toBeLessThanOrEqual(4_000);
+    }
+
+    // 50 wide lines: total is 50 (not 40) even when the 4,000-char cap trims to 19 lines.
+    const fiftyWideLines = numberedLines(50, (lineNumber) => {
+      const prefix = `W${String(lineNumber).padStart(2, '0')}:`;
+      return `${prefix}${'w'.repeat(200 - prefix.length)}`;
+    });
+    const trimmedByBoth = await step.run(
+      ctx({
+        config,
+        runCommand: async () => result({ exitCode: 1, stdout: fiftyWideLines }),
+      }),
+    );
+    expect(trimmedByBoth.kind).toBe('fail');
+    if (trimmedByBoth.kind === 'fail') {
+      const rendered = trimmedByBoth.findings.map(formatFinding)[0] ?? '';
+      expect(rendered.split('\n')[1]).toBe('  (showing last 19 of 50 lines)');
+    }
+  });
+
+  it('CONTRACT: classifies timeout, abort, exit 127, exit 126, signal, and spawn error as GATE ERROR via classifyCommandFailure', async () => {
+    const check = {
+      name: 'ports',
+      command: './check-ports.sh',
+      timeoutMs: 12_000,
+      enabled: true,
+    } as const;
+    const step = customCheckStep(check);
+    const config = cfg({ steps: { custom: [check] } });
+
+    const timedOut = await step.run(
+      ctx({
+        config,
+        runCommand: async () => result({ exitCode: null, signal: 'SIGTERM', timedOut: true }),
+      }),
+    );
+    expect(timedOut).toEqual({
+      kind: 'error',
+      name: 'custom:ports',
+      reason: 'custom:ports timed out after 12000ms',
+    });
+
+    const abortController = new AbortController();
+    abortController.abort('SIGINT');
+    const aborted = await step.run(
+      ctx({
+        config,
+        abortSignal: abortController.signal,
+        runCommand: async () => result({ exitCode: null }),
+      }),
+    );
+    expect(aborted).toEqual({
+      kind: 'error',
+      name: 'custom:ports',
+      reason: 'heimdall interrupted (SIGINT)',
+    });
+
+    const missing = await step.run(
+      ctx({
+        config,
+        runCommand: async () => result({ exitCode: 127, stderr: 'sh: ./check-ports.sh: command not found' }),
+      }),
+    );
+    expect(missing).toEqual({
+      kind: 'error',
+      name: 'custom:ports',
+      reason: 'custom:ports: command not found (exit 127); install the tool or fix steps.custom[ports].command',
+    });
+
+    const notExecutable = await step.run(
+      ctx({
+        config,
+        runCommand: async () => result({ exitCode: 126, stderr: 'Permission denied' }),
+      }),
+    );
+    expect(notExecutable).toEqual({
+      kind: 'error',
+      name: 'custom:ports',
+      reason: 'command "./check-ports.sh" is not executable (exit 126)',
+    });
+
+    const signaled = await step.run(
+      ctx({
+        config,
+        runCommand: async () => result({ exitCode: null, signal: 'SIGTERM' }),
+      }),
+    );
+    expect(signaled).toEqual({
+      kind: 'error',
+      name: 'custom:ports',
+      reason: 'command "./check-ports.sh" killed by signal SIGTERM',
+    });
+
+    const spawnErr = await step.run(
+      ctx({
+        config,
+        runCommand: async () => result({ exitCode: null, spawnError: 'spawn /bin/sh ENOENT' }),
+      }),
+    );
+    expect(spawnErr).toEqual({
+      kind: 'error',
+      name: 'custom:ports',
+      reason: 'failed to start "./check-ports.sh": spawn /bin/sh ENOENT (missing cwd or shell)',
+    });
+  });
+
+  it('CONTRACT: never excuses flakes and never runs a merge-base baseline comparison', async () => {
+    const check = {
+      name: 'ports',
+      command: './check-ports.sh',
+      timeoutMs: 30_000,
+      enabled: true,
+    } as const;
+    const step = customCheckStep(check);
+    const config = cfg({
+      steps: { custom: [check] },
+      flakes: ['src/a.test.ts > flaky test'],
+    });
+    const ensureSpy = vi.fn(async () => {
+      throw new Error('merge-base should never be called for custom checks');
+    });
+    const runSpy = vi.fn(async () =>
+      result({
+        exitCode: 1,
+        stdout: JSON.stringify({
+          testResults: [
+            {
+              name: path.join(STEP_FILES, 'src/a.test.ts'),
+              assertionResults: [{ fullName: 'flaky test', status: 'failed' }],
+            },
+          ],
+        }),
+      }),
+    );
+
+    const outcome = await step.run(
+      ctx({
+        config,
+        runCommand: runSpy,
+        mergeBase: {
+          ensure: ensureSpy,
+          dispose: () => undefined,
+        },
+      }),
+    );
+
+    expect(outcome.kind).toBe('fail');
+    if (outcome.kind === 'fail') {
+      expect(outcome.name).toBe('custom:ports');
+      expect(outcome.findings).toHaveLength(1);
+    }
+    expect(runSpy).toHaveBeenCalledTimes(1);
+    expect(ensureSpy).not.toHaveBeenCalled();
   });
 });
 

@@ -44,6 +44,8 @@ import {
   ok,
   type CommandResult,
   type CommandStepName,
+  type CustomCheckConfig,
+  type CustomStepName,
   type DiffScope,
   type Finding,
   type GateConfig,
@@ -92,7 +94,7 @@ export type StepContext = {
 };
 
 export type GateStep = {
-  readonly name: StepName;
+  readonly name: StepName | CustomStepName;
   readonly scopeToDiff: boolean;
   isEnabled(config: GateConfig): boolean;
   run(ctx: StepContext): Promise<StepResult>;
@@ -125,6 +127,25 @@ function classifyOptions(ctx: StepContext): ClassifyCommandOptions {
   };
 }
 
+async function runStepCommand(
+  ctx: StepContext,
+  name: StepName | CustomStepName,
+  command: string,
+  timeoutMs: number,
+  commandKey?: string,
+): Promise<{ command: string; result: CommandResult } | StepResult> {
+  const result = await ctx.runCommand(command, ctx.cwd, ctx.env, runCommandOptions(ctx, timeoutMs));
+  const options: ClassifyCommandOptions = {
+    ...classifyOptions(ctx),
+    ...(commandKey !== undefined ? { commandKey } : {}),
+  };
+  const failure = classifyCommandFailure(name, command, result, timeoutMs, options);
+  if (failure) {
+    return commandFailureStep(name, failure);
+  }
+  return { command, result };
+}
+
 async function runConfigured(
   ctx: StepContext,
   name: Exclude<StepName, 'line-checks'>,
@@ -133,13 +154,7 @@ async function runConfigured(
   if (!command) {
     return { kind: 'skipped', name, reason: 'disabled' };
   }
-  const timeoutMs = stepTimeoutMs(ctx.config, name);
-  const result = await ctx.runCommand(command, ctx.cwd, ctx.env, runCommandOptions(ctx, timeoutMs));
-  const failure = classifyCommandFailure(name, command, result, timeoutMs, classifyOptions(ctx));
-  if (failure) {
-    return commandFailureStep(name, failure);
-  }
-  return { command, result };
+  return runStepCommand(ctx, name, command, stepTimeoutMs(ctx.config, name));
 }
 
 type ParseFailureFn = (error: string, result: CommandResult) => string;
@@ -960,6 +975,92 @@ export const lineChecksStep: GateStep = {
     }
   },
 };
+
+const CUSTOM_OUTPUT_MAX_LINES = 40;
+const CUSTOM_OUTPUT_MAX_CHARS = 4_000;
+const CUSTOM_OUTPUT_MAX_LINE_CHARS = 400;
+
+function truncateCustomLine(line: string): string {
+  if (line.length <= CUSTOM_OUTPUT_MAX_LINE_CHARS) {
+    return line;
+  }
+  return `${line.slice(0, CUSTOM_OUTPUT_MAX_LINE_CHARS - 3)}...`;
+}
+
+function formatCustomOutputTail(result: CommandResult): string {
+  const cleaned = stripAnsi(combinedOutput(result)).replace(/\r\n?/g, '\n');
+  const lines = cleaned.split('\n');
+  while (lines.length > 0 && (lines[lines.length - 1]?.trim() ?? '') === '') {
+    lines.pop();
+  }
+  if (lines.length === 0) {
+    return '(no output)';
+  }
+  const totalLines = lines.length;
+  const recent = lines.slice(-CUSTOM_OUTPUT_MAX_LINES).map(truncateCustomLine);
+  const keptReversed: string[] = [];
+  let charCount = 0;
+  for (let i = recent.length - 1; i >= 0; i -= 1) {
+    const line = recent[i];
+    if (line === undefined) {
+      continue;
+    }
+    const added = keptReversed.length === 0 ? line.length : line.length + 1;
+    if (charCount + added > CUSTOM_OUTPUT_MAX_CHARS) {
+      break;
+    }
+    keptReversed.push(line);
+    charCount += added;
+  }
+  const kept = keptReversed.reverse();
+  if (kept.length < totalLines) {
+    return `(showing last ${kept.length} of ${totalLines} lines)\n${kept.join('\n')}`;
+  }
+  return kept.join('\n');
+}
+
+/**
+ * Build a repo-defined pass/fail command step from one `steps.custom` entry.
+ * Exit 0 passes; plain non-zero exits are RED with one finding containing the
+ * trimmed combined output tail. No flake excusal and no merge-base comparison.
+ */
+export function customCheckStep(check: CustomCheckConfig): GateStep {
+  const name: CustomStepName = `custom:${check.name}`;
+  const commandKey = `steps.custom[${check.name}].command`;
+  return {
+    name,
+    scopeToDiff: false,
+    isEnabled() {
+      return check.enabled;
+    },
+    async run(ctx) {
+      if (!check.enabled) {
+        return { kind: 'skipped', name, reason: 'disabled' };
+      }
+      const ran = await runStepCommand(ctx, name, check.command, check.timeoutMs, commandKey);
+      if (!('result' in ran)) {
+        return ran;
+      }
+      if (ran.result.exitCode === 0) {
+        return { kind: 'pass', name };
+      }
+      const body = formatCustomOutputTail(ran.result);
+      return {
+        kind: 'fail',
+        name,
+        findings: [
+          {
+            step: 'custom',
+            file: '',
+            line: 0,
+            rule: name,
+            message: `exit ${ran.result.exitCode ?? 'null'}: ${ran.command}\n${body}`,
+          },
+        ],
+      };
+    },
+  };
+}
 
 export const STEPS: readonly GateStep[] = [
   typecheckStep,

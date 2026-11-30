@@ -29,31 +29,50 @@ export function formatFinding(finding: Finding): string {
   if (finding.step === 'architecture') {
     return `[${finding.rule}] ${finding.message}`;
   }
+  // Custom check findings print `[custom:<name>] exit <N>: <command>` followed by a two-space indented tail.
+  if (finding.step === 'custom') {
+    const [head = '', ...rest] = finding.message.split('\n');
+    if (rest.length === 0) {
+      return `[${finding.rule}] ${head}`;
+    }
+    const indented = rest.map((line) => (line === '' ? '' : `  ${line}`));
+    return [`[${finding.rule}] ${head}`, ...indented].join('\n');
+  }
   return `${finding.file}:${finding.line} [${finding.rule}] ${finding.message}`;
 }
 
-function stepLine(result: StepResult): string {
+const DEFAULT_STEP_NAME_WIDTH = 15;
+
+function stepNameWidth(steps: readonly StepResult[]): number {
+  const hasCustom = steps.some((step) => step.name.startsWith('custom:'));
+  if (!hasCustom) {
+    return DEFAULT_STEP_NAME_WIDTH;
+  }
+  return steps.reduce((max, step) => Math.max(max, step.name.length), DEFAULT_STEP_NAME_WIDTH);
+}
+
+function stepLine(result: StepResult, nameWidth: number): string {
   switch (result.kind) {
     case 'pass': {
       const excused = result.excused;
       if (excused !== undefined && excused.length > 0) {
-        return `${padName(result.name)} pass  (excused ${excused.length}: ${excused.join(', ')})`;
+        return `${padName(result.name, nameWidth)} pass  (excused ${excused.length}: ${excused.join(', ')})`;
       }
-      return `${padName(result.name)} pass`;
+      return `${padName(result.name, nameWidth)} pass`;
     }
     case 'fail':
-      return `${padName(result.name)} FAIL  (${result.findings.length})`;
+      return `${padName(result.name, nameWidth)} FAIL  (${result.findings.length})`;
     case 'error':
-      return `${padName(result.name)} GATE ERROR  (${result.reason})`;
+      return `${padName(result.name, nameWidth)} GATE ERROR  (${result.reason})`;
     case 'skipped':
-      return `${padName(result.name)} skip  (${result.reason})`;
+      return `${padName(result.name, nameWidth)} skip  (${result.reason})`;
     default:
       return assertNever(result, 'unhandled step result');
   }
 }
 
-function padName(name: string): string {
-  return name.padEnd(15, ' ');
+function padName(name: string, width: number): string {
+  return name.padEnd(width, ' ');
 }
 
 export function exitCodeLabel(code: number): string {
@@ -172,8 +191,9 @@ export function formatReport(outcome: GateOutcome): string {
   if (outcome.nodeHeap !== undefined) {
     lines.push(`node-heap: ${formatNodeHeap(outcome.nodeHeap)}`);
   }
+  const nameWidth = stepNameWidth(outcome.steps);
   for (const step of outcome.steps) {
-    lines.push(stepLine(step));
+    lines.push(stepLine(step, nameWidth));
   }
   if (findings.length > 0) {
     lines.push(`findings: ${findings.length}`);

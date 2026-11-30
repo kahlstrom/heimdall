@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { emptyDiffWarning, exitCodeLabel, formatFinding, formatReport, formatRunPrelude, unversionedConfigWarning } from './report.js';
-import { EXIT_GATE_ERROR, EXIT_GREEN, EXIT_RED, type GateOutcome } from './types.js';
+import { EXIT_GATE_ERROR, EXIT_GREEN, EXIT_RED, type GateOutcome, type StepResult } from './types.js';
 
 const HEAD_SHA = 'fedcba9876543210fedcba9876543210fedcba98';
 const MERGE_BASE_SHA = 'abc123def';
@@ -384,5 +384,138 @@ describe('formatReport completeness', () => {
     expect(
       formatReport({ ...baseOutcome, nodeHeap: { kind: 'node-options' } }),
     ).toContain('node-heap: from NODE_OPTIONS');
+  });
+});
+
+describe('custom checks reporting', () => {
+  function reportOutcome(kind: 'green' | 'red', steps: readonly StepResult[]): GateOutcome {
+    const shared = {
+      baseRef: 'main',
+      mergeBaseSha: MERGE_BASE_SHA,
+      headSha: HEAD_SHA,
+      warnings: [] as const,
+      steps,
+    };
+    return kind === 'green'
+      ? { kind: 'green', exitCode: EXIT_GREEN, ...shared }
+      : { kind: 'red', exitCode: EXIT_RED, ...shared };
+  }
+
+  it('GUARD: keeps report output byte-identical when no custom step is present', () => {
+    const outcome = reportOutcome('red', [
+      { kind: 'pass', name: 'typecheck' },
+      {
+        kind: 'fail',
+        name: 'eslint',
+        findings: [{ step: 'eslint', file: 'src/app.ts', line: 9, rule: 'eqeqeq', message: 'use ===' }],
+      },
+      { kind: 'pass', name: 'knip-production' },
+      { kind: 'pass', name: 'line-checks' },
+    ]);
+
+    expect(formatReport(outcome)).toBe(
+      [
+        'src/app.ts:9 [eqeqeq] use ===',
+        '',
+        '──────── HEIMDALL SUMMARY ────────',
+        'result:   RED',
+        'exit:     1',
+        'base:     main',
+        `head:     ${HEAD_SHA}`,
+        `commit:   ${MERGE_BASE_SHA}`,
+        'typecheck       pass',
+        'eslint          FAIL  (1)',
+        'knip-production pass',
+        'line-checks     pass',
+        'findings: 1',
+        '──────────────────────────────────',
+        '',
+      ].join('\n'),
+    );
+  });
+
+  it('CONTRACT: formats custom findings as [custom:<name>] exit <N>: <command> with two-space indented output tail', () => {
+    expect(
+      formatFinding({
+        step: 'custom',
+        file: '',
+        line: 0,
+        rule: 'custom:ports',
+        message: 'exit 1: ./check-ports.sh\n(showing last 2 of 5 lines)\nline 4\n\nline 5',
+      }),
+    ).toBe(
+      [
+        '[custom:ports] exit 1: ./check-ports.sh',
+        '  (showing last 2 of 5 lines)',
+        '  line 4',
+        '',
+        '  line 5',
+      ].join('\n'),
+    );
+
+    expect(
+      formatFinding({
+        step: 'custom',
+        file: '',
+        line: 0,
+        rule: 'custom:ports',
+        message: 'exit 2: ./check-ports.sh\n(no output)',
+      }),
+    ).toBe('[custom:ports] exit 2: ./check-ports.sh\n  (no output)');
+  });
+
+  it('CONTRACT: prints custom step summary lines, widens name column for long custom names, and keeps 15-char minimum for short custom names', () => {
+    const outcome = reportOutcome('red', [
+      { kind: 'pass', name: 'tests' },
+      { kind: 'pass', name: 'custom:lint' },
+      {
+        kind: 'fail',
+        name: 'custom:check-listening-ports',
+        findings: [
+          {
+            step: 'custom',
+            file: '',
+            line: 0,
+            rule: 'custom:check-listening-ports',
+            message: 'exit 1: ./check-ports.sh\nport 4179 already bound',
+          },
+        ],
+      },
+      {
+        kind: 'error',
+        name: 'custom:db-sync',
+        reason: 'custom:db-sync timed out after 5000ms',
+      },
+    ]);
+
+    expect(formatReport(outcome)).toBe(
+      [
+        '[custom:check-listening-ports] exit 1: ./check-ports.sh',
+        '  port 4179 already bound',
+        '',
+        '──────── HEIMDALL SUMMARY ────────',
+        'result:   RED',
+        'exit:     1',
+        'base:     main',
+        `head:     ${HEAD_SHA}`,
+        `commit:   ${MERGE_BASE_SHA}`,
+        'tests                        pass',
+        'custom:lint                  pass',
+        'custom:check-listening-ports FAIL  (1)',
+        'custom:db-sync               GATE ERROR  (custom:db-sync timed out after 5000ms)',
+        'findings: 1',
+        '──────────────────────────────────',
+        '',
+      ].join('\n'),
+    );
+
+    const shortText = formatReport(
+      reportOutcome('green', [
+        { kind: 'pass', name: 'tests' },
+        { kind: 'pass', name: 'custom:lint' },
+      ]),
+    );
+    expect(shortText).toContain('tests           pass');
+    expect(shortText).toContain('custom:lint     pass');
   });
 });

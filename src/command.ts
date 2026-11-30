@@ -15,6 +15,7 @@ import {
   assertNever,
   errorMessage,
   type CommandResult,
+  type CustomStepName,
   type NodeHeap,
   type StepCrash,
   type StepName,
@@ -535,7 +536,7 @@ export function classifyCommandFailure(
 }
 
 export function commandFailureStep(
-  name: StepName | 'setup' | 'teardown',
+  name: StepName | CustomStepName | 'setup' | 'teardown',
   failure: CommandFailure,
   prefix?: string,
 ): Extract<StepResult, { readonly kind: 'error' }> {
