@@ -13,7 +13,7 @@ import { TMP_ENV } from './config.js';
 import { formatReport } from './report.js';
 import { runGate } from './runner.js';
 import { EXIT_GATE_ERROR, EXIT_GREEN } from './types.js';
-import { commandResult } from '../test/helpers/gate-test.js';
+import { commandResult, installIsolatedTmpDir } from '../test/helpers/gate-test.js';
 import { isProcessAlive, nodeCommand, waitForFile } from '../test/helpers/process.js';
 import { commitAll, withTempRepo, writeRepoFile } from '../test/helpers/temp-repo.js';
 
@@ -214,6 +214,8 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1000): Promise<void
     await new Promise<void>((resolve) => setImmediate(resolve));
   }
 }
+
+installIsolatedTmpDir();
 
 describe('startGateCli', () => {
   it('treats a missing main module as GATE ERROR exit 2', async () => {
@@ -549,6 +551,30 @@ describe('startGateCli', () => {
     runtime.emit('unhandledRejection', new Error('promise rejected'));
     await waitFor(() => runtime.exitCodes.includes(EXIT_GATE_ERROR));
     expect(runtime.stderrText()).toMatch(/GATE ERROR: unhandled rejection: promise rejected/);
+  });
+
+  it('CONTRACT: isolates TMPDIR per test so startGateCli uses a per-test port lock dir', async () => {
+    const isolatedTmp = os.tmpdir();
+    expect(path.basename(isolatedTmp)).toMatch(/^heimdall-test-tmp-/);
+    await withTempRepo(async (repo) => {
+      writeRepoFile(
+        repo,
+        'heimdall.config.json',
+        JSON.stringify({ steps: { tests: { command: 'npm test' } } }),
+      );
+      commitAll(repo, 'init');
+      const runtime = new FakeRuntime();
+      await startGateCli({
+        proc: runtime,
+        argv: [],
+        cwd: repo,
+        loadMain: loadMainWithRunCommand(async () => commandResult({ exitCode: 0, stdout: 'ok\n' })),
+      });
+      expect(runtime.exitCode).toBe(EXIT_GREEN);
+    });
+    const lockDir = path.join(isolatedTmp, 'heimdall-ports');
+    expect(fs.existsSync(lockDir)).toBe(true);
+    expect(fs.readdirSync(lockDir)).toEqual([]);
   });
 });
 

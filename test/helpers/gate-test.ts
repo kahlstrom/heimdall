@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { afterEach, beforeEach } from 'vitest';
 import { parseGateConfig } from '../../src/config.js';
 import type { CommandResult, Finding, GateConfig, GateOutcome } from '../../src/types.js';
 
@@ -103,6 +104,36 @@ export async function withProcessEnv(
       }
     }
   }
+}
+
+/**
+ * Register Vitest hooks that point `TMPDIR` at a fresh per-test directory so
+ * default port locks and temp runs never touch the real `$TMPDIR`, then remove
+ * the directory and restore the previous `TMPDIR` after each test.
+ */
+export function installIsolatedTmpDir(): void {
+  let hadTmpDir = false;
+  let previousTmpDir: string | undefined;
+  let currentTmpDir: string | undefined;
+
+  beforeEach(() => {
+    hadTmpDir = Object.prototype.hasOwnProperty.call(process.env, 'TMPDIR');
+    previousTmpDir = process.env.TMPDIR;
+    currentTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'heimdall-test-tmp-'));
+    process.env.TMPDIR = currentTmpDir;
+  });
+
+  afterEach(() => {
+    if (hadTmpDir && previousTmpDir !== undefined) {
+      process.env.TMPDIR = previousTmpDir;
+    } else {
+      delete process.env.TMPDIR;
+    }
+    if (currentTmpDir !== undefined) {
+      fs.rmSync(currentTmpDir, { recursive: true, force: true });
+      currentTmpDir = undefined;
+    }
+  });
 }
 
 export function failFindings(outcome: GateOutcome): Finding[] {

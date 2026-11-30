@@ -593,14 +593,17 @@ distinct port per name in top-level `ports` (`HEIMDALL_PORT_<NAME>`).
 - **How ports are picked:** for each needed port, Heimdall probes an ephemeral
   port on `127.0.0.1` and then probes the same port on `0.0.0.0` (both must be
   free, since macOS allows a wildcard bind alongside a loopback bind). Each
-  candidate is claimed atomically by creating `<os temp dir>/heimdall-ports/<port>.lock`
-  with exclusive creation (`wx`), recording the Heimdall process `pid` and
-  `runId`. If a candidate is busy or locked, Heimdall tries another (up to 32
-  attempts per requested port); failing to reserve the requested ports is a
-  GATE ERROR.
-- **Stale locks:** if a lock file already exists and its recorded `pid` is no
-  longer running (`ESRCH`), Heimdall unlinks the stale lock and reclaims the
-  port. Lock files held by a live process (or with invalid contents) are
+  candidate is claimed atomically by writing the Heimdall process `pid` and
+  `runId` payload to a unique temp file in `<os temp dir>/heimdall-ports` and
+  hard-linking it to `<port>.lock` (`EEXIST` means busy). All requested ports
+  share a combined budget of `32 * <number of ports>` candidate attempts
+  (including busy and lock-conflict candidates); failing to reserve the
+  requested ports within that budget is a GATE ERROR.
+- **Stale locks:** if a lock file already exists and either its recorded `pid`
+  is no longer running (`ESRCH`) or its contents are invalid and its `mtime` is
+  at least 30 seconds old, Heimdall acquires a `<port>.lock.reclaim` mutex,
+  re-checks the lock, unlinks the stale lock, and reclaims the port. Lock files
+  held by a live process (or invalid lock files newer than 30 seconds) are
   skipped.
 - **Release on every exit path:** Heimdall removes its port lock files on every
   exit path — normal GREEN/RED completion, GATE ERROR (including setup or step

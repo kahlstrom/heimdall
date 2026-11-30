@@ -29,8 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `^[A-Z][A-Z0-9_]{0,23}$`; invalid entries, duplicates, or more than 8 names
   are a GATE ERROR). Each run reserves `1 + ports.length` distinct free ports by
   probing both `127.0.0.1` and `0.0.0.0` and claiming
-  `<os.tmpdir()>/heimdall-ports/<port>.lock` exclusively (`wx`), reclaiming
-  stale locks from dead PIDs (`ESRCH`). Exports `HEIMDALL_PORT`,
+  `<os.tmpdir()>/heimdall-ports/<port>.lock` atomically via a temp file and hard
+  link, reclaiming stale dead-PID (`ESRCH`) or >30s invalid locks under a
+  `.reclaim` mutex. Exports `HEIMDALL_PORT`,
   `HEIMDALL_RUN_ID`, and one `HEIMDALL_PORT_<NAME>` per entry in `ports` to
   every command (`setup`, all enabled steps, merge-base baseline runs including
   `knip` and `knip-production`, `steps.custom`, and `teardown`), always

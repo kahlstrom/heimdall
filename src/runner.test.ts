@@ -23,6 +23,7 @@ import { DEFAULT_STEP_TIMEOUT_MS } from './types.js';
 import {
   commandResult as result,
   failFindings,
+  installIsolatedTmpDir,
   posixShellQuote,
   withFakeBinOnPath,
   withProcessEnv,
@@ -64,6 +65,8 @@ vi.mock('./git.js', async (importOriginal) => {
 });
 
 const PASSING_TESTS_CONFIG = { steps: { tests: { command: 'npm test' } } };
+
+installIsolatedTmpDir();
 
 function writeGateConfig(repo: string, raw: unknown, rel = 'heimdall.config.json'): void {
   writeRepoFile(repo, rel, `${JSON.stringify(raw)}\n`);
@@ -3766,5 +3769,17 @@ describe('runGate per-run ports and run id', () => {
         expect(report).not.toMatch(/^ports:/m);
       });
     });
+  });
+
+  it('CONTRACT: isolates TMPDIR per test so runGate uses a per-test port lock dir', async () => {
+    const isolatedTmp = os.tmpdir();
+    expect(path.basename(isolatedTmp)).toMatch(/^heimdall-test-tmp-/);
+    await seededRepo(async (repo) => {
+      const outcome = await runGate({ cwd: repo, ...mockPass() });
+      expect(outcome.kind).toBe('green');
+    });
+    const lockDir = path.join(isolatedTmp, 'heimdall-ports');
+    expect(fs.existsSync(lockDir)).toBe(true);
+    expect(fs.readdirSync(lockDir)).toEqual([]);
   });
 });

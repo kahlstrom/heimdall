@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   newRunId,
   reservePorts,
@@ -87,6 +87,14 @@ async function pickDistinctEphemeralPort(avoid: number): Promise<number> {
   return port;
 }
 
+async function pickTwoDistinctPorts(): Promise<readonly [number, number]> {
+  const [first, second] = await pickDistinctEphemeralPorts(2);
+  if (first === undefined || second === undefined) {
+    throw new Error('failed to pick two distinct ephemeral ports');
+  }
+  return [first, second];
+}
+
 function sequencePicker(first: number, fallback: number): () => number {
   let usedFirst = false;
   return () => {
@@ -106,6 +114,133 @@ async function reserveOrFail(count: number, options?: ReservePortsOptions): Prom
   }
   activeReservations.push(result.value);
   return result.value;
+}
+
+/** Capture unspied fs primitives so a simulated peer reclaim never recurses into test spies. */
+function captureRawFs() {
+  return {
+    writeFileSync: fs.writeFileSync.bind(fs),
+    linkSync: fs.linkSync.bind(fs),
+    unlinkSync: fs.unlinkSync.bind(fs),
+  };
+}
+
+/** Run a peer stale-lock reclaim following the `<lockPath>.reclaim` mutex + atomic link protocol. */
+function tryPeerReclaim(
+  lockPath: string,
+  payload: string,
+  rawFs: ReturnType<typeof captureRawFs>,
+): boolean {
+  const reclaimPath = `${lockPath}.reclaim`;
+  try {
+    rawFs.writeFileSync(reclaimPath, payload, { flag: 'wx' });
+  } catch {
+    return false;
+  }
+  const tmpPath = `${lockPath}.peer.tmp`;
+  try {
+    try {
+      rawFs.unlinkSync(lockPath);
+    } catch {
+      // Lock may already have been unlinked.
+    }
+    rawFs.writeFileSync(tmpPath, payload, { flag: 'wx' });
+    try {
+      rawFs.linkSync(tmpPath, lockPath);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      try {
+        rawFs.unlinkSync(tmpPath);
+      } catch {
+        // Best-effort temp cleanup.
+      }
+    }
+  } finally {
+    try {
+      rawFs.unlinkSync(reclaimPath);
+    } catch {
+      // Best-effort mutex cleanup.
+    }
+  }
+}
+
+async function setupLockedPortFixture(content: string): Promise<{
+  readonly lockDir: string;
+  readonly port: number;
+  readonly fallbackPort: number;
+  readonly lockPath: string;
+}> {
+  const lockDir = makeTempDir();
+  const [port, fallbackPort] = await pickTwoDistinctPorts();
+  const lockPath = path.join(lockDir, `${port}.lock`);
+  fs.writeFileSync(lockPath, content);
+  return { lockDir, port, fallbackPort, lockPath };
+}
+
+async function runInterleavedReclaim(options: {
+  readonly deadPid: number;
+  readonly firstRunId: string;
+  readonly peerRunId: string;
+  readonly hook: 'before-unlink' | 'after-read';
+}): Promise<{
+  readonly lockDir: string;
+  readonly port: number;
+  readonly fallbackPort: number;
+  readonly lockPath: string;
+  readonly reservedPorts: readonly number[];
+  readonly peerRan: boolean;
+  readonly peerWon: boolean;
+}> {
+  const fixture = await setupLockedPortFixture(JSON.stringify({ pid: options.deadPid, runId: 'deadbeef' }));
+  const rawFs = captureRawFs();
+  const peerPayload = JSON.stringify({ pid: process.pid, runId: options.peerRunId });
+  let peerRan = false;
+  let peerWon = false;
+
+  const restore =
+    options.hook === 'before-unlink'
+      ? (() => {
+          const spy = vi.spyOn(fs, 'unlinkSync').mockImplementation((target) => {
+            if (!peerRan && String(target) === fixture.lockPath) {
+              peerRan = true;
+              peerWon = tryPeerReclaim(fixture.lockPath, peerPayload, rawFs);
+            }
+            rawFs.unlinkSync(target);
+          });
+          return () => spy.mockRestore();
+        })()
+      : (() => {
+          const realReadFileSync = fs.readFileSync.bind(fs);
+          const spy = vi
+            .spyOn(fs, 'readFileSync')
+            .mockImplementation((...args: Parameters<typeof fs.readFileSync>) => {
+              const content = realReadFileSync(...args);
+              if (!peerRan && String(args[0]) === fixture.lockPath) {
+                peerRan = true;
+                peerWon = tryPeerReclaim(fixture.lockPath, peerPayload, rawFs);
+              }
+              return content;
+            });
+          return () => spy.mockRestore();
+        })();
+
+  try {
+    const reservation = await reserveOrFail(1, {
+      lockDir: fixture.lockDir,
+      runId: options.firstRunId,
+      pickCandidate: sequencePicker(fixture.port, fixture.fallbackPort),
+    });
+    return {
+      ...fixture,
+      reservedPorts: reservation.ports,
+      peerRan,
+      peerWon,
+    };
+  } finally {
+    restore();
+  }
 }
 
 /** Spawn a short-lived Node child, wait for it to exit, and return its now-dead pid. */
@@ -327,6 +462,146 @@ describe('reservePorts', () => {
     }
     expect(fs.existsSync(path.join(lockDir, `${firstFree}.lock`))).toBe(false);
     expect(fs.readdirSync(lockDir)).toEqual([]);
+  });
+
+  it('CONTRACT: serializes interleaved dead-pid reclaims with a .reclaim mutex so exactly one claimant wins', async () => {
+    const deadPid = await spawnAndExitPid();
+
+    // Window 1: second claimant runs right before the first claimant unlinks the stale lock.
+    const beforeUnlink = await runInterleavedReclaim({
+      deadPid,
+      firstRunId: 'aaaa1111',
+      peerRunId: 'bbbb1111',
+      hook: 'before-unlink',
+    });
+    const firstWonWindow1 = beforeUnlink.reservedPorts.includes(beforeUnlink.port);
+    expect(beforeUnlink.peerRan).toBe(true);
+    expect(Number(firstWonWindow1) + Number(beforeUnlink.peerWon)).toBe(1);
+    expect(firstWonWindow1).toBe(true);
+    expect(JSON.parse(fs.readFileSync(beforeUnlink.lockPath, 'utf8'))).toEqual({
+      pid: process.pid,
+      runId: 'aaaa1111',
+    });
+    expect(fs.readdirSync(beforeUnlink.lockDir)).toEqual([`${beforeUnlink.port}.lock`]);
+
+    // Window 2: second claimant completes its reclaim between the first claimant's read and mutex acquire.
+    const afterRead = await runInterleavedReclaim({
+      deadPid,
+      firstRunId: 'aaaa2222',
+      peerRunId: 'bbbb2222',
+      hook: 'after-read',
+    });
+    const firstWonWindow2 = afterRead.reservedPorts.includes(afterRead.port);
+    expect(afterRead.peerRan).toBe(true);
+    expect(Number(firstWonWindow2) + Number(afterRead.peerWon)).toBe(1);
+    expect(afterRead.peerWon).toBe(true);
+    expect(afterRead.reservedPorts).toEqual([afterRead.fallbackPort]);
+    expect(JSON.parse(fs.readFileSync(afterRead.lockPath, 'utf8'))).toEqual({
+      pid: process.pid,
+      runId: 'bbbb2222',
+    });
+    expect(fs.readdirSync(afterRead.lockDir).sort()).toEqual(
+      [`${afterRead.port}.lock`, `${afterRead.fallbackPort}.lock`].sort(),
+    );
+  });
+
+  it('CONTRACT: treats a dead-pid lock as busy while another claimant holds its .reclaim mutex', async () => {
+    const deadPid = await spawnAndExitPid();
+    const stalePayload = JSON.stringify({ pid: deadPid, runId: 'deadbeef' });
+    const { lockDir, port, fallbackPort, lockPath } = await setupLockedPortFixture(stalePayload);
+    const reclaimPath = `${lockPath}.reclaim`;
+    fs.writeFileSync(reclaimPath, JSON.stringify({ pid: process.pid, runId: 'holder01' }));
+
+    const reservation = await reserveOrFail(1, {
+      lockDir,
+      runId: 'aaaa3333',
+      pickCandidate: sequencePicker(port, fallbackPort),
+    });
+
+    expect(reservation.ports).toEqual([fallbackPort]);
+    expect(fs.readFileSync(lockPath, 'utf8')).toBe(stalePayload);
+    expect(fs.existsSync(reclaimPath)).toBe(true);
+  });
+
+  it('CONTRACT: release only unlinks lock files whose pid and runId still match this reservation', async () => {
+    const lockDir = makeTempDir();
+    const ports = await pickTwoDistinctPorts();
+    const foreignPayloads = [
+      JSON.stringify({ pid: process.pid, runId: 'bbbb5555' }),
+      JSON.stringify({ pid: process.pid + 1, runId: 'aaaa4444' }),
+    ] as const;
+
+    for (const [index, port] of ports.entries()) {
+      const foreignPayload = foreignPayloads[index];
+      if (foreignPayload === undefined) {
+        throw new Error('missing foreign payload');
+      }
+      const reservation = await reserveOrFail(1, { lockDir, runId: 'aaaa4444', pickCandidate: () => port });
+      const lockPath = path.join(lockDir, `${port}.lock`);
+      fs.writeFileSync(lockPath, foreignPayload);
+      reservation.release();
+      expect(fs.existsSync(lockPath)).toBe(true);
+      expect(fs.readFileSync(lockPath, 'utf8')).toBe(foreignPayload);
+    }
+  });
+
+  it('CONTRACT: publishes port locks atomically via linkSync without leaving temp files', async () => {
+    const lockDir = makeTempDir();
+    const port = await pickEphemeralPort();
+    const lockPath = path.join(lockDir, `${port}.lock`);
+    const linkSpy = vi.spyOn(fs, 'linkSync');
+
+    try {
+      const reservation = await reserveOrFail(1, { lockDir, runId: 'pub12345', pickCandidate: () => port });
+      expect(reservation.ports).toEqual([port]);
+      expect(linkSpy).toHaveBeenCalledTimes(1);
+      const [srcPath, dstPath] = linkSpy.mock.calls[0] ?? [];
+      expect(String(dstPath)).toBe(lockPath);
+      expect(path.dirname(String(srcPath))).toBe(lockDir);
+      expect(String(srcPath).endsWith('.lock')).toBe(false);
+      expect(fs.readdirSync(lockDir)).toEqual([`${port}.lock`]);
+    } finally {
+      linkSpy.mockRestore();
+    }
+  });
+
+  it('CONTRACT: reclaims an empty lock aged past 30s through the .reclaim mutex', async () => {
+    const { lockDir, port, fallbackPort, lockPath } = await setupLockedPortFixture('');
+    const past = new Date(Date.now() - 60_000);
+    fs.utimesSync(lockPath, past, past);
+
+    // While .reclaim is held, even an aged invalid lock is treated as busy.
+    const reclaimPath = `${lockPath}.reclaim`;
+    fs.writeFileSync(reclaimPath, JSON.stringify({ pid: process.pid, runId: 'holder02' }));
+    const skipped = await reserveOrFail(1, {
+      lockDir,
+      runId: 'skip1111',
+      pickCandidate: sequencePicker(port, fallbackPort),
+    });
+    expect(skipped.ports).toEqual([fallbackPort]);
+    expect(fs.readFileSync(lockPath, 'utf8')).toBe('');
+    fs.unlinkSync(reclaimPath);
+
+    // Once .reclaim is free, the aged empty lock is reclaimed cleanly.
+    const reclaimed = await reserveOrFail(1, { lockDir, runId: 'aged2222', pickCandidate: () => port });
+    expect(reclaimed.ports).toEqual([port]);
+    expect(JSON.parse(fs.readFileSync(lockPath, 'utf8'))).toEqual({
+      pid: process.pid,
+      runId: 'aged2222',
+    });
+    expect(fs.readdirSync(lockDir).filter((entry) => !entry.endsWith('.lock'))).toEqual([]);
+  });
+
+  it('GUARD: does not reclaim a fresh empty or corrupt lock file', async () => {
+    const { lockDir, port, fallbackPort, lockPath } = await setupLockedPortFixture('');
+    const reservation = await reserveOrFail(1, {
+      lockDir,
+      runId: 'fresh111',
+      pickCandidate: sequencePicker(port, fallbackPort),
+    });
+
+    expect(reservation.ports).toEqual([fallbackPort]);
+    expect(fs.readFileSync(lockPath, 'utf8')).toBe('');
   });
 });
 

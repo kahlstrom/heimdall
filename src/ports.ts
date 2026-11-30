@@ -3,8 +3,10 @@
  *
  * Candidates are probed on both 127.0.0.1 and 0.0.0.0 (macOS allows a wildcard
  * bind alongside a loopback bind, so both addresses must be free), then claimed
- * atomically via `<lockDir>/<port>.lock` using the `wx` flag so concurrent
- * Heimdall runs do not hand out the same port.
+ * atomically by writing a temp file in `lockDir` and hard-linking it to
+ * `<lockDir>/<port>.lock` so concurrent Heimdall runs never see partial locks
+ * or hand out the same port. Stale locks (dead pid or invalid files aged past
+ * 30s) are reclaimed under a `<port>.lock.reclaim` mutex.
  */
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
@@ -18,6 +20,7 @@ const MAX_PORT_COUNT = 16;
 const MIN_TCP_PORT = 1;
 const MAX_TCP_PORT = 65535;
 const MAX_ATTEMPTS_PER_PORT = 32;
+const STALE_INVALID_LOCK_MS = 30_000;
 const DEFAULT_LOCK_DIR_NAME = 'heimdall-ports';
 
 export type PortReservation = {
@@ -59,6 +62,14 @@ function errorCode(cause: unknown): string | undefined {
   return undefined;
 }
 
+function unlinkBestEffort(filePath: string): void {
+  try {
+    fs.unlinkSync(filePath);
+  } catch {
+    // Best-effort cleanup: file may already be gone or running inside an exit hook.
+  }
+}
+
 function isPidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -69,32 +80,84 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-function readLockPid(lockPath: string): 'missing' | 'invalid' | number {
+type LockHolder =
+  | { readonly kind: 'missing' }
+  | { readonly kind: 'invalid' }
+  | { readonly kind: 'valid'; readonly pid: number; readonly runId: string | undefined };
+
+type LockState = 'missing' | 'stale' | 'busy';
+
+function readLockHolder(lockPath: string): LockHolder {
   let raw: string;
   try {
     raw = fs.readFileSync(lockPath, 'utf8');
   } catch (cause) {
-    return errorCode(cause) === 'ENOENT' ? 'missing' : 'invalid';
+    return errorCode(cause) === 'ENOENT' ? { kind: 'missing' } : { kind: 'invalid' };
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
-    return 'invalid';
+    return { kind: 'invalid' };
   }
   if (!isRecord(parsed)) {
-    return 'invalid';
+    return { kind: 'invalid' };
   }
   const pid = parsed.pid;
   if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) {
-    return 'invalid';
+    return { kind: 'invalid' };
   }
-  return pid;
+  const runId = parsed.runId;
+  if (runId !== undefined && typeof runId !== 'string') {
+    return { kind: 'invalid' };
+  }
+  return { kind: 'valid', pid, runId };
+}
+
+function isInvalidLockStale(lockPath: string): LockState {
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(lockPath);
+  } catch (cause) {
+    return errorCode(cause) === 'ENOENT' ? 'missing' : 'busy';
+  }
+  if (!stat.isFile()) {
+    return 'busy';
+  }
+  return Date.now() - stat.mtimeMs >= STALE_INVALID_LOCK_MS ? 'stale' : 'busy';
+}
+
+function inspectLock(lockPath: string): LockState {
+  const holder = readLockHolder(lockPath);
+  if (holder.kind === 'missing') {
+    return 'missing';
+  }
+  if (holder.kind === 'invalid') {
+    return isInvalidLockStale(lockPath);
+  }
+  return isPidAlive(holder.pid) ? 'busy' : 'stale';
 }
 
 function tryWriteExclusive(lockPath: string, payload: string): ClaimResult {
+  const lockDir = path.dirname(lockPath);
+  const tmpPath = path.join(
+    lockDir,
+    `.${path.basename(lockPath)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`,
+  );
   try {
-    fs.writeFileSync(lockPath, payload, { flag: 'wx' });
+    fs.writeFileSync(tmpPath, payload, { flag: 'wx' });
+  } catch (cause) {
+    if (errorCode(cause) !== 'EEXIST') {
+      unlinkBestEffort(tmpPath);
+    }
+    return {
+      kind: 'error',
+      message: `failed to write port lock ${lockPath}: ${errorMessage(cause)}`,
+    };
+  }
+
+  try {
+    fs.linkSync(tmpPath, lockPath);
     return { kind: 'claimed' };
   } catch (cause) {
     if (errorCode(cause) === 'EEXIST') {
@@ -104,6 +167,8 @@ function tryWriteExclusive(lockPath: string, payload: string): ClaimResult {
       kind: 'error',
       message: `failed to write port lock ${lockPath}: ${errorMessage(cause)}`,
     };
+  } finally {
+    unlinkBestEffort(tmpPath);
   }
 }
 
@@ -113,23 +178,47 @@ function claimPortLock(lockPath: string, payload: string): ClaimResult {
     return initial;
   }
 
-  const holder = readLockPid(lockPath);
-  if (holder === 'missing') {
+  const state = inspectLock(lockPath);
+  if (state === 'missing') {
     return tryWriteExclusive(lockPath, payload);
   }
-  if (holder === 'invalid' || isPidAlive(holder)) {
+  if (state === 'busy') {
     return { kind: 'busy' };
   }
 
-  // Reclaim stale lock from a dead pid.
+  // Serialize stale-lock reclaim so two claimants never unlink each other's fresh lock.
+  const reclaimPath = `${lockPath}.reclaim`;
   try {
-    fs.unlinkSync(lockPath);
+    fs.writeFileSync(reclaimPath, payload, { flag: 'wx' });
   } catch (cause) {
-    if (errorCode(cause) !== 'ENOENT') {
+    if (errorCode(cause) === 'EEXIST') {
       return { kind: 'busy' };
     }
+    return {
+      kind: 'error',
+      message: `failed to create port reclaim lock ${reclaimPath}: ${errorMessage(cause)}`,
+    };
   }
-  return tryWriteExclusive(lockPath, payload);
+
+  try {
+    const current = inspectLock(lockPath);
+    if (current === 'missing') {
+      return tryWriteExclusive(lockPath, payload);
+    }
+    if (current !== 'stale') {
+      return { kind: 'busy' };
+    }
+    try {
+      fs.unlinkSync(lockPath);
+    } catch (cause) {
+      if (errorCode(cause) !== 'ENOENT') {
+        return { kind: 'busy' };
+      }
+    }
+    return tryWriteExclusive(lockPath, payload);
+  } finally {
+    unlinkBestEffort(reclaimPath);
+  }
 }
 
 function probeBind(host: string, port: number): Promise<ProbeResult> {
@@ -232,7 +321,8 @@ export async function reservePorts(
     return err(`failed to create port lock directory ${lockDir}: ${errorMessage(cause)}`);
   }
 
-  const payload = formatLockPayload(options?.runId);
+  const expectedRunId = options?.runId;
+  const payload = formatLockPayload(expectedRunId);
   const maxAttempts = count * MAX_ATTEMPTS_PER_PORT;
   const claimedPorts: number[] = [];
   const claimedSet = new Set<number>();
@@ -245,10 +335,9 @@ export async function reservePorts(
     }
     released = true;
     for (const lockPath of claimedLockPaths) {
-      try {
-        fs.unlinkSync(lockPath);
-      } catch {
-        // Best-effort: release may run in a synchronous exit hook or after external removal.
+      const holder = readLockHolder(lockPath);
+      if (holder.kind === 'valid' && holder.pid === process.pid && holder.runId === expectedRunId) {
+        unlinkBestEffort(lockPath);
       }
     }
   };
