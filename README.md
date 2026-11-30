@@ -195,6 +195,7 @@ defaults below are exactly what `src/config.ts` accepts.
 | `teardown` | array of non-empty strings | `[]` | `["docker compose down"]` |
 | `protectedPaths` | array of non-empty glob strings | `[]` (check off) | `["src/generated/**", "vendor/**"]` |
 | `testGlobs` | array of non-empty glob strings | `["**/*.test.*", "**/*.spec.*", "**/__tests__/**", "**/test/**", "**/tests/**", "**/e2e/**", "**/*.config.*"]` | `["**/*.test.*", "src/fixtures/**"]` |
+| `ports` | array of unique strings matching `^[A-Z][A-Z0-9_]{0,23}$` (at most 8) | `[]` | `["DB", "API"]` |
 
 `requireParentBase`: when `true` and neither `--base` nor `baseRef` is set, a
 resolved base of `main` or `origin/main`, or no upstream at all, is a **GATE
@@ -225,13 +226,21 @@ built-in `test-import` and `test-env` checks. When omitted, Heimdall uses the
 default list above. An explicit array replaces the defaults; `[]` matches no
 files.
 
+`ports`: optional list of up to 8 unique uppercase port names (each matching
+`^[A-Z][A-Z0-9_]{0,23}$`). Heimdall always reserves one free localhost TCP port
+(`HEIMDALL_PORT`) and generates an 8-character lowercase hex run id
+(`HEIMDALL_RUN_ID`) on every run; each entry in `ports` reserves one additional
+distinct port exported as `HEIMDALL_PORT_<NAME>`. Invalid names, duplicates, or
+more than 8 names are a GATE ERROR. See [Parallel runs](#parallel-runs).
+
 At least one step must be enabled.
 
 Every run prints the resolved **base** and where it came from (`--base`,
 config, upstream, or fallback), the merge-base **short sha**, and the
-**changed-file count** before setup and steps. The final `HEIMDALL SUMMARY`
-still includes the `base:` line and a `head:` line with the full sha the gate
-ran on.
+**changed-file count** before setup and steps. Once base guards pass and ports
+are reserved, Heimdall also prints `run-id:` and `ports:` before setup. The
+final `HEIMDALL SUMMARY` is unchanged and still includes the `base:` line and a
+`head:` line with the full sha the gate ran on.
 
 ### `steps.<name>` command steps
 
@@ -298,8 +307,9 @@ Built-in. No command.
 ### `steps.custom`
 
 Optional array of repo-defined pass/fail command checks (default `[]`). Each
-entry runs in the repo root on the live tree, with `HEIMDALL_TMP` and
-`HEIMDALL_CONFIG_DIR` set, **after** the built-in steps (after `line-checks`),
+entry runs in the repo root on the live tree, with `HEIMDALL_TMP`,
+`HEIMDALL_CONFIG_DIR`, `HEIMDALL_PORT`, `HEIMDALL_RUN_ID`, and any
+`HEIMDALL_PORT_<NAME>` set, **after** the built-in steps (after `line-checks`),
 in declared order. Each entry is reported as `custom:<name>` in the summary
 and counts toward the "at least one step must be enabled" rule.
 
@@ -524,6 +534,9 @@ Unknown flags are a GATE ERROR.
 | `GATE_CONFIG_DIR` | Deprecated alias; still set so older commands keep working. |
 | `HEIMDALL_TMP` | Set by Heimdall: per-run temp directory (deleted afterwards). |
 | `GATE_TMP` | Deprecated alias; still set. |
+| `HEIMDALL_PORT` | Always set by Heimdall: a free localhost TCP port reserved for this run. Overrides any inherited value. |
+| `HEIMDALL_PORT_<NAME>` | Set by Heimdall for each `<NAME>` listed in top-level `ports`: an additional distinct free localhost TCP port for this run. Overrides any inherited value. |
+| `HEIMDALL_RUN_ID` | Always set by Heimdall: an 8-character lowercase hex id unique to this run. Overrides any inherited value. |
 | `HEIMDALL_ALLOW_CONFIG_CHANGE` | `=1` skips the in-repo config-change RED and the outside-repo uncommitted-config RED. |
 | `GATE_ALLOW_CONFIG_CHANGE` | Deprecated alias. |
 | `HEIMDALL_ALLOW_WIDE` | `=1` continues when the diff exceeds `maxChangedFiles`. |
@@ -533,6 +546,13 @@ Unknown flags are a GATE ERROR.
 Using a `GATE_*` name without the matching `HEIMDALL_*` name prints a one-line
 deprecation warning. Using `gate.config.json` instead of
 `heimdall.config.json` does the same.
+
+`HEIMDALL_PORT`, `HEIMDALL_RUN_ID`, and any configured `HEIMDALL_PORT_<NAME>`
+are always set by Heimdall, always override same-named variables inherited from
+the parent environment, and are visible to every command Heimdall runs:
+`setup`, all enabled built-in steps, merge-base baseline runs (including `knip`
+and `knip-production`), `steps.custom`, and `teardown`. There are no `GATE_*`
+aliases for these variables.
 
 `$HEIMDALL_CONFIG_DIR` is the folder that holds the config file that was used
 (in-repo or under `$HEIMDALL_HOME`), including on knip's merge-base run, so a
@@ -561,6 +581,54 @@ secretlint 14.x reads `@secretlint/secretlint-rule-preset-recommend` from
 npx --no-install -p secretlint@14 secretlint --secretlintrc "$HEIMDALL_CONFIG_DIR/.secretlintrc.json" --format json "**/*"
 npx --no-install -p dependency-cruiser@18 depcruise --config "$HEIMDALL_CONFIG_DIR/.dependency-cruiser.cjs" src --output-type json
 ```
+
+## Parallel runs
+
+When several Heimdall runs execute at the same time (for example parallel
+agents or worktrees), hardcoded host ports and container names collide. On
+every run, Heimdall generates an 8-character lowercase hex `HEIMDALL_RUN_ID`
+and reserves one primary free localhost TCP port (`HEIMDALL_PORT`) plus one
+distinct port per name in top-level `ports` (`HEIMDALL_PORT_<NAME>`).
+
+- **How ports are picked:** for each needed port, Heimdall probes an ephemeral
+  port on `127.0.0.1` and then probes the same port on `0.0.0.0` (both must be
+  free, since macOS allows a wildcard bind alongside a loopback bind). Each
+  candidate is claimed atomically by creating `<os temp dir>/heimdall-ports/<port>.lock`
+  with exclusive creation (`wx`), recording the Heimdall process `pid` and
+  `runId`. If a candidate is busy or locked, Heimdall tries another (up to 32
+  attempts per requested port); failing to reserve the requested ports is a
+  GATE ERROR.
+- **Stale locks:** if a lock file already exists and its recorded `pid` is no
+  longer running (`ESRCH`), Heimdall unlinks the stale lock and reclaims the
+  port. Lock files held by a live process (or with invalid contents) are
+  skipped.
+- **Release on every exit path:** Heimdall removes its port lock files on every
+  exit path — normal GREEN/RED completion, GATE ERROR (including setup or step
+  failures), a first `SIGINT`/`SIGTERM`/`SIGHUP` after teardown finishes, a
+  second-signal forced exit, and a synchronous `process` `exit` hook for paths
+  that bypass `finally`.
+- **Honest race:** port locks coordinate **Heimdall runs only**. Between
+  Heimdall probing a port and your `setup` or test command actually binding it,
+  another non-Heimdall program on the machine can still grab that port. Make
+  the command that binds `$HEIMDALL_PORT` (or `$HEIMDALL_PORT_<NAME>`) fail
+  loudly on bind failure rather than silently picking another port.
+
+After the `base:` / `merge-base:` / `changed files:` prelude (and base guards)
+and before `setup`, Heimdall prints the run id and reserved ports:
+
+```text
+run-id: 4f2a9c01
+ports: PORT=54321
+```
+
+With `"ports": ["DB", "API"]`:
+
+```text
+run-id: 4f2a9c01
+ports: PORT=54321 DB=54322 API=54323
+```
+
+`HEIMDALL SUMMARY` itself is unchanged.
 
 ## Tool output
 
@@ -620,6 +688,8 @@ from the live install.
 base: main (fallback)
 merge-base: a1b2c3d
 changed files: 3
+run-id: 4f2a9c01
+ports: PORT=54321
 
 src/app.ts:12 [eqeqeq] Expected '===' and instead saw '=='.
 

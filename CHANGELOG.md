@@ -23,6 +23,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`SIGINT`/`SIGTERM`/`SIGHUP`, preserving bounded teardown and second-signal
   forced exit) are GATE ERROR. `"enabled": false` skips silently. No merge-base
   comparison and no flake excusal; the config lock applies as usual.
+- Per-run localhost TCP port reservation (`src/ports.ts`) and 8-character
+  lowercase hex run id (`HEIMDALL_RUN_ID`) for parallel runs, plus the optional
+  top-level `ports` config key (array of up to 8 unique uppercase names matching
+  `^[A-Z][A-Z0-9_]{0,23}$`; invalid entries, duplicates, or more than 8 names
+  are a GATE ERROR). Each run reserves `1 + ports.length` distinct free ports by
+  probing both `127.0.0.1` and `0.0.0.0` and claiming
+  `<os.tmpdir()>/heimdall-ports/<port>.lock` exclusively (`wx`), reclaiming
+  stale locks from dead PIDs (`ESRCH`). Exports `HEIMDALL_PORT`,
+  `HEIMDALL_RUN_ID`, and one `HEIMDALL_PORT_<NAME>` per entry in `ports` to
+  every command (`setup`, all enabled steps, merge-base baseline runs including
+  `knip` and `knip-production`, `steps.custom`, and `teardown`), always
+  overriding same-named variables inherited from the parent environment. Prints
+  `run-id: <id>` and `ports: PORT=<n> [<NAME>=<n> ...]` after the base prelude
+  and before `setup` (`HEIMDALL SUMMARY` is unchanged). Releases all port locks
+  on every exit path (normal completion, RED, GATE ERROR, first interrupt after
+  teardown, second-signal forced cleanup, and synchronous `process` `exit`
+  hook); failure to reserve ports is a GATE ERROR.
 
 ## [0.5.0] - 2026-11-29
 

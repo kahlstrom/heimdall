@@ -265,7 +265,9 @@ Rules for this step:
   change touches it. Leave it empty if the user has none.
 - **Ask whether the tests need setup or teardown**, such as starting a test
   database. Put those commands in `setup` and `teardown`. Setup failure is a
-  GATE ERROR; teardown always runs.
+  GATE ERROR; teardown always runs. Never hardcode host ports or container
+  names — use `$HEIMDALL_PORT`, `$HEIMDALL_RUN_ID`, and top-level `ports` so
+  parallel runs do not collide (see below).
 - **Ask about the base branch.** By default Heimdall compares against
   `--base` if given, then config `baseRef`, then the branch's upstream when
   it tracks a different branch, otherwise `main`, then `origin/main`. If the
@@ -438,6 +440,38 @@ secrets), and exit 127/126, timeouts, signals, or crashes are GATE ERROR.
       { "name": "schema-check", "command": "node scripts/check-schema.mjs" }
     ]
   }
+}
+```
+
+### Parallel-safe `setup` and `teardown` (`$HEIMDALL_PORT`, `$HEIMDALL_RUN_ID`, `ports`)
+
+When `setup` or `teardown` (or a test or custom check) starts local containers
+or services, never hardcode host ports or container names. Heimdall reserves a
+free localhost port (`$HEIMDALL_PORT`) and generates an 8-character lowercase
+hex run id (`$HEIMDALL_RUN_ID`) for every run, always overriding any inherited
+values and passing them to `setup`, every step, merge-base baseline runs,
+custom checks, and `teardown`.
+
+If the repo needs several service ports (for example a database and a cache or
+API server), list up to 8 unique uppercase names matching
+`^[A-Z][A-Z0-9_]{0,23}$` in top-level `ports` (for example
+`"ports": ["DB", "CACHE"]`); Heimdall reserves a distinct port for each and
+exports `$HEIMDALL_PORT_DB` and `$HEIMDALL_PORT_CACHE` alongside
+`$HEIMDALL_PORT`.
+
+```json
+{
+  "setup": [
+    "docker run -d --name \"test-db-$HEIMDALL_RUN_ID\" -p \"127.0.0.1:$HEIMDALL_PORT:5432\" -e POSTGRES_PASSWORD=test postgres:16"
+  ],
+  "steps": {
+    "tests": {
+      "command": "DATABASE_URL=\"postgres://postgres:test@127.0.0.1:$HEIMDALL_PORT/postgres\" npx --no-install vitest run --reporter=json"
+    }
+  },
+  "teardown": [
+    "docker rm -f \"test-db-$HEIMDALL_RUN_ID\""
+  ]
 }
 ```
 
