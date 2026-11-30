@@ -7,6 +7,7 @@ import {
   COMMAND_STEP_NAMES,
   DEFAULT_STEP_TIMEOUT_MS,
   DEFAULT_TEST_GLOBS,
+  STEP_NAMES,
   type GateConfig,
 } from './types.js';
 
@@ -874,6 +875,271 @@ describe('parseGateConfig', () => {
     if (!badTimeout.ok) {
       expect(badTimeout.error).toMatch(/steps\.knip-production\.timeoutMs/);
     }
+  });
+});
+
+describe('parseGateConfig: steps.custom', () => {
+  it('CONTRACT: parses a valid steps.custom array with defaults for timeoutMs and enabled', () => {
+    const longValidName = `a${'0'.repeat(30)}z`;
+    const parsed = parseGateConfig(
+      {
+        steps: {
+          custom: [
+            { name: 'schema-sync', command: 'node scripts/check-schema.js' },
+            { name: 'a', command: 'echo ok', timeoutMs: 12_000, enabled: true },
+            { name: longValidName, enabled: false },
+            { name: 'disabled-with-cmd', command: 'echo off', timeoutMs: 5_000, enabled: false },
+          ],
+        },
+      },
+      'x',
+    );
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.value.steps.custom).toEqual([
+        {
+          name: 'schema-sync',
+          command: 'node scripts/check-schema.js',
+          timeoutMs: DEFAULT_STEP_TIMEOUT_MS,
+          enabled: true,
+        },
+        {
+          name: 'a',
+          command: 'echo ok',
+          timeoutMs: 12_000,
+          enabled: true,
+        },
+        {
+          name: longValidName,
+          command: '',
+          timeoutMs: DEFAULT_STEP_TIMEOUT_MS,
+          enabled: false,
+        },
+        {
+          name: 'disabled-with-cmd',
+          command: 'echo off',
+          timeoutMs: 5_000,
+          enabled: false,
+        },
+      ]);
+    }
+  });
+
+  it('CONTRACT: defaults steps.custom to an empty array when absent', () => {
+    const parsed = parseGateConfig({ steps: { tests: { command: 't' } } }, 'x');
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.value.steps.custom).toEqual([]);
+    }
+  });
+
+  it('CONTRACT: rejects bad or duplicate custom check names with steps.custom[i] errors', () => {
+    const badNames: unknown[] = [
+      undefined,
+      123,
+      '',
+      'BadName',
+      '1check',
+      '-check',
+      'my_check',
+      `a${'b'.repeat(32)}`,
+    ];
+    for (const badName of badNames) {
+      const entry = badName === undefined ? { command: 'echo ok' } : { name: badName, command: 'echo ok' };
+      const parsed = parseGateConfig({ steps: { custom: [entry] } }, 'x');
+      expect(parsed.ok, String(badName)).toBe(false);
+      if (!parsed.ok) {
+        expect(parsed.error, String(badName)).toMatch(/steps\.custom\[0\]\.name/);
+      }
+    }
+
+    const dupEnabled = parseGateConfig(
+      {
+        steps: {
+          custom: [
+            { name: 'dup', command: 'echo a' },
+            { name: 'dup', command: 'echo b' },
+          ],
+        },
+      },
+      'x',
+    );
+    expect(dupEnabled.ok).toBe(false);
+    if (!dupEnabled.ok) {
+      expect(dupEnabled.error).toMatch(/steps\.custom\[1\]\.name/);
+    }
+
+    const dupDisabled = parseGateConfig(
+      {
+        steps: {
+          custom: [
+            { name: 'dup', command: 'echo a' },
+            { name: 'dup', enabled: false },
+          ],
+        },
+      },
+      'x',
+    );
+    expect(dupDisabled.ok).toBe(false);
+    if (!dupDisabled.ok) {
+      expect(dupDisabled.error).toMatch(/steps\.custom\[1\]\.name/);
+    }
+  });
+
+  it('CONTRACT: rejects non-array steps.custom, non-object entries, unknown fields, bad command, enabled, or timeoutMs', () => {
+    for (const badCustom of [{}, 'echo hi', null, 42]) {
+      const parsed = parseGateConfig({ steps: { custom: badCustom } }, 'x');
+      expect(parsed.ok).toBe(false);
+      if (!parsed.ok) {
+        expect(parsed.error).toMatch(/steps\.custom must be an array/);
+      }
+    }
+
+    for (const badEntry of ['echo hi', null, 123, []]) {
+      const parsed = parseGateConfig({ steps: { custom: [badEntry] } }, 'x');
+      expect(parsed.ok).toBe(false);
+      if (!parsed.ok) {
+        expect(parsed.error).toMatch(/steps\.custom\[0\] must be an object/);
+      }
+    }
+
+    const unknownField = parseGateConfig(
+      {
+        steps: {
+          custom: [
+            { name: 'first', command: 'echo 1' },
+            { name: 'second', command: 'echo 2', extra: true },
+          ],
+        },
+      },
+      'x',
+    );
+    expect(unknownField.ok).toBe(false);
+    if (!unknownField.ok) {
+      expect(unknownField.error).toMatch(/steps\.custom\[1\]: unknown key.*"extra"/);
+    }
+
+    const badEnabled = parseGateConfig(
+      { steps: { custom: [{ name: 'a', command: 'echo 1', enabled: 'yes' }] } },
+      'x',
+    );
+    expect(badEnabled.ok).toBe(false);
+    if (!badEnabled.ok) {
+      expect(badEnabled.error).toMatch(/steps\.custom\[0\]\.enabled must be a boolean/);
+    }
+
+    for (const badCommandEntry of [
+      { name: 'a' },
+      { name: 'a', command: '' },
+      { name: 'a', command: '   ' },
+      { name: 'a', command: 42 },
+      { name: 'a', command: 42, enabled: false },
+    ]) {
+      const parsed = parseGateConfig({ steps: { custom: [badCommandEntry] } }, 'x');
+      expect(parsed.ok).toBe(false);
+      if (!parsed.ok) {
+        expect(parsed.error).toMatch(/steps\.custom\[0\]\.command/);
+      }
+    }
+
+    for (const badTimeout of [0, -1, 1.5, 'fast']) {
+      const parsed = parseGateConfig(
+        {
+          steps: {
+            custom: [
+              { name: 'first', command: 'echo 1' },
+              { name: 'second', command: 'echo 2', timeoutMs: badTimeout },
+            ],
+          },
+        },
+        'x',
+      );
+      expect(parsed.ok).toBe(false);
+      if (!parsed.ok) {
+        expect(parsed.error).toMatch(/steps\.custom\[1\]\.timeoutMs must be a positive integer/);
+      }
+    }
+  });
+
+  it('CONTRACT: counts enabled custom checks toward at-least-one-step and rejects when all custom checks are disabled', () => {
+    const onlyCustom = parseGateConfig(
+      { steps: { custom: [{ name: 'only-check', command: 'echo ok' }] } },
+      'x',
+    );
+    expect(onlyCustom.ok).toBe(true);
+
+    const disabledOnly = parseGateConfig(
+      { steps: { custom: [{ name: 'only-check', command: 'echo ok', enabled: false }] } },
+      'x',
+    );
+    expect(disabledOnly.ok).toBe(false);
+    if (!disabledOnly.ok) {
+      expect(disabledOnly.error).toMatch(/at least one step/);
+    }
+
+    const emptyOnly = parseGateConfig({ steps: { custom: [] } }, 'x');
+    expect(emptyOnly.ok).toBe(false);
+    if (!emptyOnly.ok) {
+      expect(emptyOnly.error).toMatch(/at least one step/);
+    }
+  });
+
+  it('GUARD: rejects unknown keys under steps', () => {
+    const parsed = parseGateConfig(
+      { steps: { tests: { command: 't' }, nope: { command: 'x' } } },
+      'x',
+    );
+    expect(parsed.ok).toBe(false);
+    if (!parsed.ok) {
+      expect(parsed.error).toMatch(/steps: unknown key.*"nope"/);
+    }
+  });
+
+  it('GUARD: parses configs without steps.custom identically to before', () => {
+    const parsed = parseGateConfig(
+      {
+        baseRef: ' main ',
+        requireParentBase: true,
+        maxChangedFiles: 42,
+        steps: {
+          tests: { command: 'npm test', timeoutMs: 1_000 },
+          'line-checks': true,
+        },
+        setup: ['echo a'],
+        teardown: ['echo b'],
+        protectedPaths: ['secret/**'],
+        testGlobs: ['**/*.spec.ts'],
+      },
+      'heimdall.config.json',
+    );
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.value.baseRef).toBe('main');
+      expect(parsed.value.requireParentBase).toBe(true);
+      expect(parsed.value.maxChangedFiles).toBe(42);
+      expect(parsed.value.steps.tests).toEqual({
+        enabled: true,
+        command: 'npm test',
+        timeoutMs: 1_000,
+      });
+      expect(parsed.value.steps['line-checks']).toEqual({
+        enabled: true,
+        allowSilencing: [],
+        allowTestImports: [],
+        commentPatterns: [],
+        testEnvNames: [],
+      });
+      expect(parsed.value.setup).toEqual(['echo a']);
+      expect(parsed.value.teardown).toEqual(['echo b']);
+      expect(parsed.value.protectedPaths).toEqual(['secret/**']);
+      expect(parsed.value.testGlobs).toEqual(['**/*.spec.ts']);
+      expect(parsed.value.flakes).toEqual([]);
+    }
+  });
+
+  it('GUARD: does not widen STEP_NAMES or COMMAND_STEP_NAMES with custom', () => {
+    expect(STEP_NAMES).not.toContain('custom');
+    expect(COMMAND_STEP_NAMES).not.toContain('custom');
   });
 });
 

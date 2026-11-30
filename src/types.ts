@@ -88,6 +88,11 @@ export type EslintStepConfig = CommandStepConfig & {
   readonly maxWarnings: number | undefined;
 };
 
+/** Repo-defined pass/fail command check under `steps.custom`. */
+export type CustomCheckConfig = CommandStepConfig & {
+  readonly name: string;
+};
+
 export type LineChecksConfig = {
   readonly enabled: boolean;
   readonly allowSilencing: readonly string[];
@@ -113,6 +118,7 @@ export type GateConfig = {
     readonly secrets: CommandStepConfig | undefined;
     readonly architecture: CommandStepConfig | undefined;
     readonly 'line-checks': LineChecksConfig | undefined;
+    readonly custom: readonly CustomCheckConfig[];
   };
   readonly flakes: readonly string[];
   readonly setup: readonly string[];

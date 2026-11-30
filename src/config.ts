@@ -21,11 +21,11 @@ import {
   ok,
   type CommandStepConfig,
   type CommandStepName,
+  type CustomCheckConfig,
   type EslintStepConfig,
   type GateConfig,
   type LineChecksConfig,
   type Result,
-  type StepName,
 } from './types.js';
 
 const TOP_LEVEL_KEYS = new Set([
@@ -39,8 +39,10 @@ const TOP_LEVEL_KEYS = new Set([
   'protectedPaths',
   'testGlobs',
 ]);
-const STEP_KEYS = new Set<StepName>(STEP_NAMES);
+const STEP_KEYS = new Set<string>([...STEP_NAMES, 'custom']);
 const COMMAND_STEP_FIELD_KEYS = new Set(['enabled', 'command', 'timeoutMs']);
+const CUSTOM_CHECK_FIELD_KEYS = new Set(['name', 'command', 'timeoutMs', 'enabled']);
+const CUSTOM_CHECK_NAME_RE = /^[a-z][a-z0-9-]{0,31}$/;
 const ESLINT_STEP_FIELD_KEYS = new Set(['enabled', 'command', 'timeoutMs', 'maxWarnings']);
 const LINE_CHECKS_FIELD_KEYS = new Set([
   'enabled',
@@ -330,6 +332,39 @@ function parseMaxChangedFiles(value: unknown): Result<number> {
   return ok(value);
 }
 
+function parseCommandStepFields(
+  value: Record<string, unknown>,
+  pathPrefix: string,
+  allowedKeys: Set<string>,
+): Result<CommandStepConfig> {
+  const extra = unknownKeysMessage(pathPrefix, Object.keys(value), allowedKeys);
+  if (extra) {
+    return err(extra);
+  }
+  if (value.enabled !== undefined && typeof value.enabled !== 'boolean') {
+    return err(`${pathPrefix}.enabled must be a boolean`);
+  }
+  const timeoutMs = parseTimeoutMs(value.timeoutMs, `${pathPrefix}.timeoutMs`);
+  if (!timeoutMs.ok) {
+    return timeoutMs;
+  }
+  const enabled = value.enabled !== false;
+  if (!enabled) {
+    if (value.command !== undefined && typeof value.command !== 'string') {
+      return err(`${pathPrefix}.command must be a string`);
+    }
+    return ok({
+      enabled: false,
+      command: typeof value.command === 'string' ? value.command : '',
+      timeoutMs: timeoutMs.value,
+    });
+  }
+  if (typeof value.command !== 'string' || value.command.trim() === '') {
+    return err(`${pathPrefix}.command must be a non-empty string when the step is enabled`);
+  }
+  return ok({ enabled: true, command: value.command, timeoutMs: timeoutMs.value });
+}
+
 function parseCommandStep(
   value: unknown,
   stepName: CommandStepName,
@@ -341,32 +376,41 @@ function parseCommandStep(
   if (!isRecord(value)) {
     return err(`steps.${stepName} must be an object`);
   }
-  const extra = unknownKeysMessage(`steps.${stepName}`, Object.keys(value), allowedKeys);
-  if (extra) {
-    return err(extra);
+  return parseCommandStepFields(value, `steps.${stepName}`, allowedKeys);
+}
+
+function parseCustomChecks(value: unknown): Result<readonly CustomCheckConfig[]> {
+  if (value === undefined) {
+    return ok([]);
   }
-  if (value.enabled !== undefined && typeof value.enabled !== 'boolean') {
-    return err(`steps.${stepName}.enabled must be a boolean`);
+  if (!Array.isArray(value)) {
+    return err('steps.custom must be an array');
   }
-  const timeoutMs = parseTimeoutMs(value.timeoutMs, `steps.${stepName}.timeoutMs`);
-  if (!timeoutMs.ok) {
-    return timeoutMs;
-  }
-  const enabled = value.enabled !== false;
-  if (!enabled) {
-    if (value.command !== undefined && typeof value.command !== 'string') {
-      return err(`steps.${stepName}.command must be a string`);
+  const seenNames = new Set<string>();
+  const checks: CustomCheckConfig[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const entry: unknown = value[index];
+    const pathPrefix = `steps.custom[${index}]`;
+    if (!isRecord(entry)) {
+      return err(`${pathPrefix} must be an object`);
     }
-    return ok({
-      enabled: false,
-      command: typeof value.command === 'string' ? value.command : '',
-      timeoutMs: timeoutMs.value,
+    const base = parseCommandStepFields(entry, pathPrefix, CUSTOM_CHECK_FIELD_KEYS);
+    if (!base.ok) {
+      return base;
+    }
+    if (typeof entry.name !== 'string' || !CUSTOM_CHECK_NAME_RE.test(entry.name)) {
+      return err(`${pathPrefix}.name must match ${CUSTOM_CHECK_NAME_RE.source}`);
+    }
+    if (seenNames.has(entry.name)) {
+      return err(`${pathPrefix}.name is duplicated (${JSON.stringify(entry.name)})`);
+    }
+    seenNames.add(entry.name);
+    checks.push({
+      name: entry.name,
+      ...base.value,
     });
   }
-  if (typeof value.command !== 'string' || value.command.trim() === '') {
-    return err(`steps.${stepName}.command must be a non-empty string when the step is enabled`);
-  }
-  return ok({ enabled: true, command: value.command, timeoutMs: timeoutMs.value });
+  return ok(checks);
 }
 
 function parseEslintStep(value: unknown): Result<EslintStepConfig | undefined> {
@@ -546,6 +590,10 @@ export function parseGateConfig(raw: unknown, configPath: string): Result<GateCo
   if (!lineChecks.ok) {
     return lineChecks;
   }
+  const custom = parseCustomChecks(stepsRaw.custom);
+  if (!custom.ok) {
+    return custom;
+  }
 
   const flakes = parseStringArray(raw.flakes, 'flakes');
   if (!flakes.ok) {
@@ -584,7 +632,8 @@ export function parseGateConfig(raw: unknown, configPath: string): Result<GateCo
 
   const enabledCount =
     COMMAND_STEP_NAMES.filter((name) => commandSteps[name]?.enabled).length +
-    (lineChecks.value?.enabled ? 1 : 0);
+    (lineChecks.value?.enabled ? 1 : 0) +
+    custom.value.filter((check) => check.enabled).length;
   if (enabledCount === 0) {
     return err('at least one step must be enabled');
   }
@@ -597,6 +646,7 @@ export function parseGateConfig(raw: unknown, configPath: string): Result<GateCo
     steps: {
       ...commandSteps,
       'line-checks': lineChecks.value,
+      custom: custom.value,
     },
     flakes: flakes.value,
     setup: setup.value,
