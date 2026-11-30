@@ -1,8 +1,11 @@
 import { execFileSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
+import { startGateCli } from './cli-start.js';
 import { CONFIG_DIR_ENV, DEPRECATED_CONFIG_WARNING, LEGACY_CONFIG_DIR_ENV, TMP_ENV, LEGACY_TMP_ENV } from './config.js';
 import { runActiveCleanups, runCommand as realRunCommand, type RunCommandOptions } from './command.js';
 import { formatFinding, formatReport } from './report.js';
@@ -2847,5 +2850,411 @@ describe('teardown interrupt bounds', () => {
       steps: { tests: { command: 'npm test' } },
       teardown: ['echo down'],
     });
+  });
+});
+
+describe('runGate custom checks', () => {
+  function raceWithCompletion<T>(ready: Promise<T>, completion: Promise<unknown>): Promise<T> {
+    return Promise.race([
+      ready,
+      completion.then(() => {
+        throw new Error('gate finished before custom check signaled readiness');
+      }),
+    ]);
+  }
+
+  function createTestCliRuntime() {
+    const emitter = new EventEmitter();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    let stderrBuf = '';
+    stdout.resume();
+    stderr.setEncoding('utf8');
+    stderr.on('data', (chunk: string) => {
+      stderrBuf += chunk;
+    });
+    const exitCodes: number[] = [];
+    const proc: {
+      argv: string[];
+      cwd: () => string;
+      stdout: NodeJS.WritableStream;
+      stderr: NodeJS.WritableStream;
+      exitCode: number | string | null | undefined;
+      on(event: string, listener: (...args: unknown[]) => void): unknown;
+      off(event: string, listener: (...args: unknown[]) => void): unknown;
+      exit(code?: number): void;
+    } = {
+      argv: ['node', 'cli.js'],
+      cwd: () => '/tmp',
+      stdout,
+      stderr,
+      exitCode: undefined,
+      on: (event, listener) => emitter.on(event, listener),
+      off: (event, listener) => emitter.off(event, listener),
+      exit: (code) => {
+        if (typeof code === 'number') {
+          proc.exitCode = code;
+          exitCodes.push(code);
+        }
+      },
+    };
+    return {
+      proc,
+      emit: (event: string) => emitter.emit(event),
+      exitCodes,
+      stderrText: () => stderrBuf,
+    };
+  }
+
+  function killIfAlive(pid: number | undefined): void {
+    if (pid === undefined || !isProcessAlive(pid)) {
+      return;
+    }
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      // already gone
+    }
+  }
+
+  async function waitUntilGone(pid: number, timeoutMs = 10_000): Promise<void> {
+    const started = Date.now();
+    while (isProcessAlive(pid)) {
+      if (Date.now() - started > timeoutMs) {
+        throw new Error(`timed out waiting for pid ${pid} to exit`);
+      }
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 15);
+      });
+    }
+  }
+
+  async function runCustomChecks(custom: readonly unknown[]) {
+    let outcome: Awaited<ReturnType<typeof runGate>> | undefined;
+    await seededRepo(
+      async (repo) => {
+        outcome = await runGate({ cwd: repo });
+      },
+      { steps: { 'line-checks': false, custom } },
+    );
+    if (outcome === undefined) {
+      throw new Error('runGate did not produce an outcome');
+    }
+    return outcome;
+  }
+
+  it('GUARD: preserves built-in step order and results when no custom checks are configured', async () => {
+    await seededRepo(
+      async (repo) => {
+        const ran: string[] = [];
+        const outcome = await runGate({
+          cwd: repo,
+          runCommand: async (command) => {
+            ran.push(command);
+            return result({ exitCode: 0, stdout: 'ok\n' });
+          },
+        });
+        expect(outcome.kind).toBe('green');
+        expect(outcome.exitCode).toBe(0);
+        expect(ran).toEqual(['tsc --noEmit', 'npm test']);
+        expect(outcome.steps.map((step) => step.name)).toEqual(['typecheck', 'tests', 'line-checks']);
+      },
+      {
+        steps: {
+          typecheck: { command: 'tsc --noEmit' },
+          tests: { command: 'npm test' },
+          'line-checks': true,
+        },
+      },
+    );
+  });
+
+  it('CONTRACT: runs enabled custom checks in declared order after line-checks in repo root with run env, skips disabled ones silently, and updates HEIMDALL SUMMARY', async () => {
+    await withTempGateHome(async (gateHome) => {
+      await seededRepo(async (repo) => {
+        const configDir = path.dirname(
+          writeHomeGateConfig(gateHome, path.basename(repo), {
+            steps: {
+              tests: { command: 'npm test' },
+              'line-checks': true,
+              custom: [
+                { name: 'first', command: 'check-first' },
+                { name: 'off', command: 'check-off', enabled: false },
+                { name: 'second', command: 'check-second' },
+                { name: 'third', command: 'check-third' },
+              ],
+            },
+          }),
+        );
+        const calls: Array<{
+          readonly command: string;
+          readonly cwd: string;
+          readonly tmp: string | undefined;
+          readonly configDir: string | undefined;
+        }> = [];
+        const outcome = await runGate({
+          cwd: path.join(repo, 'src'),
+          runCommand: async (command, cwd, env) => {
+            calls.push({
+              command,
+              cwd,
+              tmp: env[TMP_ENV],
+              configDir: env[CONFIG_DIR_ENV],
+            });
+            if (command === 'check-second') {
+              return result({ exitCode: 2, stderr: 'bad check output\n' });
+            }
+            return result({ exitCode: 0, stdout: 'ok\n' });
+          },
+        });
+
+        expect(outcome.kind).toBe('red');
+        expect(outcome.exitCode).toBe(1);
+        expect(calls.map((call) => call.command)).toEqual([
+          'npm test',
+          'check-first',
+          'check-second',
+          'check-third',
+        ]);
+        const realRepo = fs.realpathSync(repo);
+        for (const call of calls.slice(1)) {
+          expect(fs.realpathSync(call.cwd)).toBe(realRepo);
+          expect(call.tmp).toMatch(/heimdall-run-/);
+          expect(call.configDir).toBe(configDir);
+        }
+        expect(outcome.steps.map((step) => step.name)).toEqual([
+          'tests',
+          'line-checks',
+          'custom:first',
+          'custom:second',
+          'custom:third',
+        ]);
+        const report = formatReport(outcome);
+        expect(report).toContain('[custom:second] exit 2: check-second\n  bad check output');
+        expect(report).toMatch(/custom:first\s+pass/);
+        expect(report).toMatch(/custom:second\s+FAIL {2}\(1\)/);
+        expect(report).toMatch(/custom:third\s+pass/);
+        expect(report).toContain('findings: 1');
+        expect(report).not.toContain('custom:off');
+      }, null);
+    });
+  });
+
+  it('CONTRACT: aborts a running custom check cleanly, skips later checks, and runs teardown with its bounded 15000ms timeout', async () => {
+    await seededRepo(
+      async (repo) => {
+        const pidFile = path.join(repo, 'custom-hang.pid');
+        const abort = new AbortController();
+        let laterRan = false;
+        let teardownOptions: RunCommandOptions | undefined;
+        await withProcessEnv({ CUSTOM_HANG_PID_FILE: pidFile }, async () => {
+          const pending = runGate({
+            cwd: repo,
+            abortSignal: abort.signal,
+            runCommand: async (command, cwd, env, options) => {
+              if (command === 'later-custom') {
+                laterRan = true;
+                return result({ exitCode: 0 });
+              }
+              if (command === 'teardown-after-custom') {
+                teardownOptions = options;
+                return result({ exitCode: 0, stdout: 'cleaned\n' });
+              }
+              return realRunCommand(command, cwd, env, options);
+            },
+          });
+
+          let pid: number | undefined;
+          try {
+            pid = Number(await raceWithCompletion(waitForFile(pidFile, 10_000), pending));
+            expect(isProcessAlive(pid)).toBe(true);
+            abort.abort('SIGTERM');
+            const outcome = await pending;
+            expect(outcome.kind).toBe('error');
+            expect(outcome.exitCode).toBe(2);
+            if (outcome.kind === 'error') {
+              expect(outcome.reason).toBe('heimdall interrupted (SIGTERM)');
+            }
+            expect(outcome.steps).toEqual([
+              { kind: 'error', name: 'custom:hang', reason: 'heimdall interrupted (SIGTERM)' },
+            ]);
+            expect(laterRan).toBe(false);
+            expect(isProcessAlive(pid)).toBe(false);
+            expect(teardownOptions?.timeoutMs).toBe(15_000);
+            expect(teardownOptions?.signal).toBeDefined();
+            expect(teardownOptions?.signal).not.toBe(abort.signal);
+            expect(formatReport(outcome)).toMatch(/custom:hang\s+GATE ERROR {2}\(heimdall interrupted \(SIGTERM\)\)/);
+          } finally {
+            abort.abort('SIGTERM');
+            killIfAlive(pid);
+            await pending;
+          }
+        });
+      },
+      {
+        steps: {
+          'line-checks': false,
+          custom: [
+            { name: 'hang', command: nodeCommand(atomicPidSnippet('CUSTOM_HANG_PID_FILE')), timeoutMs: 30_000 },
+            { name: 'later', command: 'later-custom' },
+          ],
+        },
+        teardown: ['teardown-after-custom'],
+      },
+    );
+  });
+
+  it('CONTRACT: names the pending enabled custom check when aborted before the step loop starts', async () => {
+    await seededRepo(
+      async (repo) => {
+        const abort = new AbortController();
+        abort.abort('SIGHUP');
+        let ranCommand = false;
+        const outcome = await runGate({
+          cwd: repo,
+          abortSignal: abort.signal,
+          runCommand: async () => {
+            ranCommand = true;
+            return result({ exitCode: 0 });
+          },
+        });
+        expect(ranCommand).toBe(false);
+        expect(outcome.kind).toBe('error');
+        expect(outcome.exitCode).toBe(2);
+        expect(outcome.steps).toEqual([
+          { kind: 'error', name: 'custom:next-up', reason: 'heimdall interrupted (SIGHUP)' },
+        ]);
+      },
+      {
+        steps: {
+          'line-checks': false,
+          custom: [
+            { name: 'disabled-one', command: 'echo off', enabled: false },
+            { name: 'next-up', command: 'echo next' },
+          ],
+        },
+      },
+    );
+  });
+
+  it('CONTRACT: second stop signal while a custom check is running force-exits with SIGKILL and exit 2', async () => {
+    await seededRepo(
+      async (repo) => {
+        const pidFile = path.join(repo, 'custom-force.pid');
+        const afterFile = path.join(repo, 'custom-after.ran');
+        await withProcessEnv({ CUSTOM_FORCE_PID_FILE: pidFile, CUSTOM_AFTER_FILE: afterFile }, async () => {
+          const runtime = createTestCliRuntime();
+          const done = startGateCli({
+            proc: runtime.proc,
+            argv: [],
+            cwd: repo,
+          });
+
+          let pid: number | undefined;
+          const killSpy = vi.spyOn(process, 'kill');
+          try {
+            pid = Number(await raceWithCompletion(waitForFile(pidFile, 10_000), done));
+            expect(isProcessAlive(pid)).toBe(true);
+
+            // First signal stays graceful while the custom check ignores SIGTERM.
+            runtime.emit('SIGINT');
+            expect(runtime.exitCodes).toEqual([]);
+            expect(runtime.stderrText()).toBe('');
+            expect(isProcessAlive(pid)).toBe(true);
+
+            // Second signal synchronously SIGKILLs the custom check and force-exits 2.
+            killSpy.mockClear();
+            runtime.emit('SIGTERM');
+            const signals = killSpy.mock.calls.map((call) => call[1]);
+            expect(signals).toContain('SIGKILL');
+            expect(signals).not.toContain('SIGTERM');
+            expect(runtime.proc.exitCode).toBe(2);
+            expect(runtime.exitCodes).toEqual([2]);
+            expect(runtime.stderrText()).toBe('GATE ERROR: heimdall interrupted (SIGTERM, forced)\n');
+
+            await done;
+            await waitUntilGone(pid);
+            expect(isProcessAlive(pid)).toBe(false);
+            expect(fs.existsSync(afterFile)).toBe(false);
+          } finally {
+            killSpy.mockRestore();
+            killIfAlive(pid);
+            await done;
+          }
+        });
+      },
+      {
+        steps: {
+          'line-checks': false,
+          custom: [
+            {
+              name: 'slow',
+              command: nodeCommand(atomicPidSnippet('CUSTOM_FORCE_PID_FILE', { ignoreSigterm: true })),
+              timeoutMs: 30_000,
+            },
+            {
+              name: 'after',
+              command: nodeCommand("require('node:fs').writeFileSync(process.env.CUSTOM_AFTER_FILE, 'ran')"),
+            },
+          ],
+        },
+      },
+    );
+  });
+
+  it('CONTRACT: runs real shell custom checks end to end for exit 0, exit 3, exit 127, and timeout', async () => {
+    const passing = await runCustomChecks([
+      { name: 'ok', command: nodeCommand("process.stdout.write('all good\\n')") },
+    ]);
+    expect(passing.kind).toBe('green');
+    expect(passing.exitCode).toBe(0);
+    expect(formatReport(passing)).toMatch(/custom:ok\s+pass/);
+
+    const failing = await runCustomChecks([
+      {
+        name: 'check',
+        command: nodeCommand(
+          "process.stdout.write('first line\\n'); process.stderr.write('tail problem\\n'); process.exit(3);",
+        ),
+      },
+    ]);
+    expect(failing.kind).toBe('red');
+    expect(failing.exitCode).toBe(1);
+    const failReport = formatReport(failing);
+    expect(failReport).toContain('[custom:check] exit 3:');
+    expect(failReport).toContain('  first line');
+    expect(failReport).toContain('  tail problem');
+    expect(failReport).toMatch(/custom:check\s+FAIL {2}\(1\)/);
+    expect(failReport).toContain('findings: 1');
+
+    const missing = await runCustomChecks([{ name: 'missing', command: 'exit 127' }]);
+    expect(missing.kind).toBe('error');
+    expect(missing.exitCode).toBe(2);
+    if (missing.kind === 'error') {
+      expect(missing.reason).toBe(
+        'custom:missing: command not found (exit 127); install the tool or fix steps.custom[missing].command',
+      );
+    }
+
+    const timedOut = await runCustomChecks([
+      { name: 'slow', command: nodeCommand('setInterval(() => {}, 1000)'), timeoutMs: 250 },
+    ]);
+    expect(timedOut.kind).toBe('error');
+    expect(timedOut.exitCode).toBe(2);
+    if (timedOut.kind === 'error') {
+      expect(timedOut.reason).toBe('custom:slow timed out after 250ms');
+    }
+    expect(formatReport(timedOut)).toMatch(/custom:slow\s+GATE ERROR {2}\(custom:slow timed out after 250ms\)/);
+  });
+
+  it('GUARD: rejects unknown optional or advisory fields on steps.custom as GATE ERROR', async () => {
+    for (const extra of [{ optional: true }, { advisory: true }]) {
+      const outcome = await runCustomChecks([{ name: 'strict', command: 'exit 0', ...extra }]);
+      expect(outcome.kind).toBe('error');
+      expect(outcome.exitCode).toBe(2);
+      if (outcome.kind === 'error') {
+        expect(outcome.reason).toMatch(/unknown key/);
+      }
+    }
   });
 });

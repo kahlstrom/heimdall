@@ -235,9 +235,10 @@ ran on.
 
 ### `steps.<name>` command steps
 
-Allowed names: `typecheck`, `tests`, `eslint`, `knip`, `knip-production`,
-`jscpd`, `secrets`, `architecture`. A missing step is off. A present step is on
-unless `"enabled": false`.
+Allowed built-in command step names: `typecheck`, `tests`, `eslint`, `knip`,
+`knip-production`, `jscpd`, `secrets`, `architecture` (plus built-in
+`line-checks` and the `custom` array below). A missing step is off. A present
+step is on unless `"enabled": false`.
 
 | Key | Type | Default | Example |
 | --- | --- | --- | --- |
@@ -294,6 +295,59 @@ Built-in. No command.
 | `commentPatterns` | array of non-empty regex strings (compiled with no flags; invalid regex is a GATE ERROR) | `[]` (check off) | `["\\bPhase \\d+\\b", "\\b(?:JIRA|ABC)-\\d+\\b"]` |
 | `testEnvNames` | array of non-empty strings | `[]` | `["PLAYWRIGHT_TEST", "E2E_MODE"]` |
 
+### `steps.custom`
+
+Optional array of repo-defined pass/fail command checks (default `[]`). Each
+entry runs in the repo root on the live tree, with `HEIMDALL_TMP` and
+`HEIMDALL_CONFIG_DIR` set, **after** the built-in steps (after `line-checks`),
+in declared order. Each entry is reported as `custom:<name>` in the summary
+and counts toward the "at least one step must be enabled" rule.
+
+```json
+{
+  "steps": {
+    "custom": [
+      {
+        "name": "schema-check",
+        "command": "node scripts/check-schema.mjs",
+        "timeoutMs": 60000
+      }
+    ]
+  }
+}
+```
+
+| Key | Type | Default | Example |
+| --- | --- | --- | --- |
+| `name` | string matching `^[a-z][a-z0-9-]{0,31}$`, unique within `steps.custom` | required | `"schema-check"` |
+| `command` | non-empty string | required when enabled | `"node scripts/check-schema.mjs"` |
+| `timeoutMs` | positive integer | `300000` (5 minutes) | `60000` |
+| `enabled` | boolean | `true` | `false` |
+
+Unknown keys on an entry are a GATE ERROR; there is no optional or advisory
+mode.
+
+- **Exit codes and verdicts:** exit `0` is **pass**; any plain non-zero exit is
+  **RED** with one finding (`[custom:<name>] exit <N>: <command>` followed by
+  the indented output tail) counted in `findings:`. Exit `127` (command not
+  found, naming `steps.custom[<name>].command`), exit `126` (not executable),
+  timeout, signal kill, OOM/native crash, spawn failure, null exit, and
+  interrupt (`SIGINT`/`SIGTERM`/`SIGHUP`) are **GATE ERROR** (exit 2).
+- **Disabling:** `"enabled": false` skips the check silently (command does not
+  run and the check is omitted from `HEIMDALL SUMMARY`), same as a disabled
+  built-in step.
+- **No merge-base comparison:** custom checks run on the live tree only, so
+  each repo owns whether its script is fair to pre-existing code.
+- **No flake excusal:** `flakes` never excuses a custom check failure.
+- **Output tail:** combined `stdout` and `stderr` (ANSI-stripped) is trimmed to
+  the last **40 lines** and **4,000 characters** (each line capped at 400
+  characters) and is **not redacted**. Do not print secrets from custom check
+  scripts.
+- **Config lock:** the same config lock applies — editing `steps.custom` in an
+  in-repo config, or leaving uncommitted config or helper script changes in a
+  version-controlled outside-repo config directory, is **RED** unless
+  `HEIMDALL_ALLOW_CONFIG_CHANGE=1` is set.
+
 ### New problems only
 
 Secrets and jscpd findings are limited to **files and lines changed versus the
@@ -322,7 +376,8 @@ a leftover is new when it has no distinct base finding whose value is at
 least as high. Other rules, including remaining core `max-*` rules and plugin
 rules such as `@typescript-eslint/max-params`, match by digit-stripped message
 only, so a worse value there is not caught. Tests and
-typecheck run in full. `line-checks` only looks at added lines. An empty
+typecheck run in full. `line-checks` only looks at added lines. `steps.custom`
+checks run on the live tree with no merge-base comparison. An empty
 diff against the resolved base prints a **WARNING** in the summary naming
 that base.
 
@@ -576,9 +631,10 @@ base:     main
 head:     b2c3d4e5f6789012345678901234567890abcdef
 commit:   a1b2c3d4e5f6789012345678901234567890abcd
 scope:    3 files, 40 added lines
-eslint       FAIL  (1)
-tests        pass
-line-checks  pass
+eslint          FAIL  (1)
+tests           pass
+line-checks     pass
+custom:schema   pass
 findings: 1
 ──────────────────────────────────
 ```

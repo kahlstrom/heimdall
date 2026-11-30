@@ -45,7 +45,7 @@ import {
   type ResolvedBaseRef,
 } from './git.js';
 import { emptyDiffWarning, formatRunPrelude, unversionedConfigWarning } from './report.js';
-import { STEPS, createMergeBaseSession, type StepContext } from './steps.js';
+import { STEPS, createMergeBaseSession, customCheckStep, type GateStep, type StepContext } from './steps.js';
 import {
   DEFAULT_STEP_TIMEOUT_MS,
   EXIT_GATE_ERROR,
@@ -799,7 +799,12 @@ async function runGateWithHeap(
       ...(abortSignal !== undefined ? { abortSignal } : {}),
     };
 
-    for (const step of STEPS) {
+    const allSteps: readonly GateStep[] = [
+      ...STEPS,
+      ...config.steps.custom.map((check) => customCheckStep(check)),
+    ];
+
+    for (const step of allSteps) {
       if (abortSignal?.aborted) {
         break;
       }
@@ -819,8 +824,8 @@ async function runGateWithHeap(
 
     if (abortSignal?.aborted && !steps.some((step) => step.kind === 'error')) {
       const done = new Set(steps.map((step) => step.name));
-      const pending = STEPS.find((step) => step.isEnabled(config) && !done.has(step.name));
-      const named = pending ?? STEPS.find((step) => step.isEnabled(config));
+      const pending = allSteps.find((step) => step.isEnabled(config) && !done.has(step.name));
+      const named = pending ?? allSteps.find((step) => step.isEnabled(config));
       steps.push({
         kind: 'error',
         name: named?.name ?? 'setup',

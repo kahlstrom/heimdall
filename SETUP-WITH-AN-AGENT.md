@@ -420,6 +420,27 @@ the user does not want a separate production pass or if knip was omitted above.
    baseline count and any leftover findings to review, and paste the no-change
    `HEIMDALL SUMMARY` block.
 
+### Optional: custom checks (`steps.custom`)
+
+Use `steps.custom` only for the repo's own pass/fail scripts (for example a
+schema, migration, or i18n check) that are not covered by a built-in step.
+Never use `steps.custom` to wrap a built-in tool (`typecheck`, `tests`,
+`eslint`, `knip`, `jscpd`, `secrets`, `architecture`) or to hide failures (for
+example with `|| true`). Custom checks run on the live tree after the built-in
+steps, with no merge-base comparison and no flake excusal; non-zero exits are
+RED with the trimmed output tail (not redacted, so scripts must not print
+secrets), and exit 127/126, timeouts, signals, or crashes are GATE ERROR.
+
+```json
+{
+  "steps": {
+    "custom": [
+      { "name": "schema-check", "command": "node scripts/check-schema.mjs" }
+    ]
+  }
+}
+```
+
 A minimal config for a TypeScript + Vitest + ESLint repo:
 
 ```json

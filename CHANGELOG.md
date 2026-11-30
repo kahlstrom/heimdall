@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Repo-defined pass/fail checks via `steps.custom` (array of `{ name, command,
+  timeoutMs?, enabled? }` objects; `name` must match `^[a-z][a-z0-9-]{0,31}$`
+  and be unique within `steps.custom`; unknown keys are a GATE ERROR). Enabled
+  custom checks run in declared order in the repo root on the live tree after
+  the built-in steps (after `line-checks`) with `HEIMDALL_TMP` and
+  `HEIMDALL_CONFIG_DIR` set, and are reported as `custom:<name>` in
+  `HEIMDALL SUMMARY`. Exit `0` passes; plain non-zero exits are RED with one
+  finding containing the ANSI-stripped combined output tail (trimmed to the
+  last 40 lines and 4,000 characters, 400 characters per line, not redacted);
+  exit `127` (naming `steps.custom[<name>].command`), exit `126`, timeout,
+  signal kill, OOM/native crash, spawn failure, null exit, and interrupt
+  (`SIGINT`/`SIGTERM`/`SIGHUP`, preserving bounded teardown and second-signal
+  forced exit) are GATE ERROR. `"enabled": false` skips silently. No merge-base
+  comparison and no flake excusal; the config lock applies as usual.
+
 ## [0.5.0] - 2026-11-29
 
 ### Changed
