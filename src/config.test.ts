@@ -1143,6 +1143,159 @@ describe('parseGateConfig: steps.custom', () => {
   });
 });
 
+describe('parseGateConfig: ports', () => {
+  it('CONTRACT: parses a valid ports array in order, boundary lengths, up to 8 names, and empty array', () => {
+    const ordered = parseGateConfig(
+      { steps: { tests: { command: 't' } }, ports: ['DB', 'REDIS_CACHE'] },
+      'x',
+    );
+    expect(ordered.ok).toBe(true);
+    if (ordered.ok) {
+      expect(ordered.value.ports).toEqual(['DB', 'REDIS_CACHE']);
+    }
+
+    const maxLenName = `A${'0'.repeat(22)}_`;
+    expect(maxLenName).toHaveLength(24);
+    const eightNames = ['A', 'B2', 'C_3', 'D', 'E', 'F', 'G', maxLenName];
+    const atLimit = parseGateConfig(
+      { steps: { tests: { command: 't' } }, ports: eightNames },
+      'x',
+    );
+    expect(atLimit.ok).toBe(true);
+    if (atLimit.ok) {
+      expect(atLimit.value.ports).toEqual(eightNames);
+    }
+
+    const empty = parseGateConfig({ steps: { tests: { command: 't' } }, ports: [] }, 'x');
+    expect(empty.ok).toBe(true);
+    if (empty.ok) {
+      expect(empty.value.ports).toEqual([]);
+    }
+  });
+
+  it('CONTRACT: defaults ports to an empty array when absent', () => {
+    const parsed = parseGateConfig({ steps: { tests: { command: 't' } } }, 'x');
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.value.ports).toEqual([]);
+    }
+  });
+
+  it('CONTRACT: rejects non-array ports and more than 8 port names with errors naming ports', () => {
+    for (const badShape of ['DB', {}, null, 42, true]) {
+      const parsed = parseGateConfig({ steps: { tests: { command: 't' } }, ports: badShape }, 'x');
+      expect(parsed.ok, String(badShape)).toBe(false);
+      if (!parsed.ok) {
+        expect(parsed.error, String(badShape)).toMatch(/ports must be an array/);
+      }
+    }
+
+    const nineNames = ['P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7', 'P8', 'P9'];
+    const tooMany = parseGateConfig({ steps: { tests: { command: 't' } }, ports: nineNames }, 'x');
+    expect(tooMany.ok).toBe(false);
+    if (!tooMany.ok) {
+      expect(tooMany.error).toMatch(/ports\b.*8/);
+    }
+  });
+
+  it('CONTRACT: rejects non-string entries, bad names, and duplicates with errors naming ports[i]', () => {
+    for (const nonString of [123, null, {}, true, []]) {
+      const parsed = parseGateConfig(
+        { steps: { tests: { command: 't' } }, ports: ['DB', nonString] },
+        'x',
+      );
+      expect(parsed.ok, String(nonString)).toBe(false);
+      if (!parsed.ok) {
+        expect(parsed.error, String(nonString)).toMatch(/ports\[1\]/);
+      }
+    }
+
+    const badNames = [
+      '',
+      '   ',
+      'db',
+      'Db',
+      '1DB',
+      '_DB',
+      'REDIS-CACHE',
+      'DB ',
+      `A${'B'.repeat(24)}`,
+    ];
+    for (const badName of badNames) {
+      const parsed = parseGateConfig(
+        { steps: { tests: { command: 't' } }, ports: ['DB', badName] },
+        'x',
+      );
+      expect(parsed.ok, JSON.stringify(badName)).toBe(false);
+      if (!parsed.ok) {
+        expect(parsed.error, JSON.stringify(badName)).toMatch(/ports\[1\]/);
+      }
+    }
+
+    const duplicate = parseGateConfig(
+      { steps: { tests: { command: 't' } }, ports: ['DB', 'REDIS_CACHE', 'DB'] },
+      'x',
+    );
+    expect(duplicate.ok).toBe(false);
+    if (!duplicate.ok) {
+      expect(duplicate.error).toMatch(/ports\[2\]/);
+    }
+  });
+
+  it('GUARD: parses configs without ports identically to before', () => {
+    const parsed = parseGateConfig(
+      {
+        baseRef: ' main ',
+        requireParentBase: true,
+        maxChangedFiles: 25,
+        steps: {
+          tests: { command: 'npm test', timeoutMs: 2_000 },
+          'line-checks': true,
+        },
+        setup: ['echo up'],
+        teardown: ['echo down'],
+        protectedPaths: ['secret/**'],
+        testGlobs: ['**/*.spec.ts'],
+      },
+      'heimdall.config.json',
+    );
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.value.baseRef).toBe('main');
+      expect(parsed.value.requireParentBase).toBe(true);
+      expect(parsed.value.maxChangedFiles).toBe(25);
+      expect(parsed.value.steps.tests).toEqual({
+        enabled: true,
+        command: 'npm test',
+        timeoutMs: 2_000,
+      });
+      expect(parsed.value.steps['line-checks']).toEqual({
+        enabled: true,
+        allowSilencing: [],
+        allowTestImports: [],
+        commentPatterns: [],
+        testEnvNames: [],
+      });
+      expect(parsed.value.setup).toEqual(['echo up']);
+      expect(parsed.value.teardown).toEqual(['echo down']);
+      expect(parsed.value.protectedPaths).toEqual(['secret/**']);
+      expect(parsed.value.testGlobs).toEqual(['**/*.spec.ts']);
+      expect(parsed.value.flakes).toEqual([]);
+    }
+  });
+
+  it('GUARD: rejects unknown top-level keys', () => {
+    const parsed = parseGateConfig(
+      { steps: { tests: { command: 't' } }, bogusTopKey: ['DB'] },
+      'x',
+    );
+    expect(parsed.ok).toBe(false);
+    if (!parsed.ok) {
+      expect(parsed.error).toMatch(/config: unknown key.*"bogusTopKey"/);
+    }
+  });
+});
+
 describe('package.json tool pins', () => {
   it('pins eslint, knip, jscpd, vitest, and typescript to exact versions', () => {
     const pkgPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../package.json');

@@ -128,6 +128,8 @@ export type GateConfig = {
   readonly protectedPaths: readonly string[];
   /** Repo-relative globs for test files. Absent defaults to DEFAULT_TEST_GLOBS; empty matches nothing. */
   readonly testGlobs: readonly string[];
+  /** Optional named per-run ports. Absent defaults to empty. */
+  readonly ports: readonly string[];
 };
 
 export type DiffScope = {

@@ -38,11 +38,14 @@ const TOP_LEVEL_KEYS = new Set([
   'teardown',
   'protectedPaths',
   'testGlobs',
+  'ports',
 ]);
 const STEP_KEYS = new Set<string>([...STEP_NAMES, 'custom']);
 const COMMAND_STEP_FIELD_KEYS = new Set(['enabled', 'command', 'timeoutMs']);
 const CUSTOM_CHECK_FIELD_KEYS = new Set(['name', 'command', 'timeoutMs', 'enabled']);
 const CUSTOM_CHECK_NAME_RE = /^[a-z][a-z0-9-]{0,31}$/;
+const PORT_NAME_RE = /^[A-Z][A-Z0-9_]{0,23}$/;
+const MAX_NAMED_PORTS = 8;
 const ESLINT_STEP_FIELD_KEYS = new Set(['enabled', 'command', 'timeoutMs', 'maxWarnings']);
 const LINE_CHECKS_FIELD_KEYS = new Set([
   'enabled',
@@ -303,6 +306,35 @@ function parseStringArray(value: unknown, pathPrefix: string): Result<readonly s
     items.push(item);
   }
   return ok(items);
+}
+
+function parsePorts(value: unknown): Result<readonly string[]> {
+  if (value === undefined) {
+    return ok([]);
+  }
+  if (!Array.isArray(value)) {
+    return err('ports must be an array of strings');
+  }
+  if (value.length > MAX_NAMED_PORTS) {
+    return err(`ports must have at most ${MAX_NAMED_PORTS} names`);
+  }
+  const seen = new Set<string>();
+  const ports: string[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const entry: unknown = value[index];
+    if (typeof entry !== 'string') {
+      return err(`ports[${index}] must be a string`);
+    }
+    if (!PORT_NAME_RE.test(entry)) {
+      return err(`ports[${index}] must match ${PORT_NAME_RE.source}`);
+    }
+    if (seen.has(entry)) {
+      return err(`ports[${index}] is duplicated (${JSON.stringify(entry)})`);
+    }
+    seen.add(entry);
+    ports.push(entry);
+  }
+  return ok(ports);
 }
 
 function parseTimeoutMs(value: unknown, pathPrefix: string): Result<number> {
@@ -629,6 +661,10 @@ export function parseGateConfig(raw: unknown, configPath: string): Result<GateCo
   if (!testGlobs.ok) {
     return testGlobs;
   }
+  const ports = parsePorts(raw.ports);
+  if (!ports.ok) {
+    return ports;
+  }
 
   const enabledCount =
     COMMAND_STEP_NAMES.filter((name) => commandSteps[name]?.enabled).length +
@@ -653,6 +689,7 @@ export function parseGateConfig(raw: unknown, configPath: string): Result<GateCo
     teardown: teardown.value,
     protectedPaths: protectedPaths.value,
     testGlobs: testGlobs.value,
+    ports: ports.value,
   });
 }
 
