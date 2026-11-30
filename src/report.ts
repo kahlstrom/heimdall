@@ -120,6 +120,24 @@ export function formatRunPrelude(
   return `base: ${baseRef} ${baseSourceLabel(source)}\nmerge-base: ${mergeBaseSha.slice(0, 7)}\nchanged files: ${changedFileCount}\n`;
 }
 
+export type NamedPort = {
+  readonly name: string;
+  readonly port: number;
+};
+
+/**
+ * Printed after port reservation and before setup so parallel runs show their
+ * run id and assigned localhost ports.
+ */
+export function formatRunPorts(
+  runId: string,
+  primaryPort: number,
+  namedPorts: readonly NamedPort[] = [],
+): string {
+  const entries = [`PORT=${primaryPort}`, ...namedPorts.map(({ name, port }) => `${name}=${port}`)];
+  return `run-id: ${runId}\nports: ${entries.join(' ')}\n`;
+}
+
 /**
  * Loud summary line when the story has no changes versus the resolved base.
  */

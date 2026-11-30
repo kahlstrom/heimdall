@@ -67,6 +67,9 @@ export const ALLOW_WIDE_ENV = 'HEIMDALL_ALLOW_WIDE';
 export const LEGACY_ALLOW_WIDE_ENV = 'GATE_ALLOW_WIDE';
 export const TMP_ENV = 'HEIMDALL_TMP';
 export const LEGACY_TMP_ENV = 'GATE_TMP';
+export const PORT_ENV = 'HEIMDALL_PORT';
+export const PORT_ENV_PREFIX = 'HEIMDALL_PORT_';
+export const RUN_ID_ENV = 'HEIMDALL_RUN_ID';
 export const DEPRECATED_CONFIG_WARNING =
   'gate.config.json is deprecated; rename to heimdall.config.json';
 

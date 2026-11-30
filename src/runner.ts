@@ -24,6 +24,9 @@ import {
   LEGACY_ALLOW_WIDE_ENV,
   LEGACY_CONFIG_DIR_ENV,
   LEGACY_TMP_ENV,
+  PORT_ENV,
+  PORT_ENV_PREFIX,
+  RUN_ID_ENV,
   TMP_ENV,
   deprecatedEnvWarnings,
   envFlag,
@@ -44,7 +47,8 @@ import {
   resolveBaseRef,
   type ResolvedBaseRef,
 } from './git.js';
-import { emptyDiffWarning, formatRunPrelude, unversionedConfigWarning } from './report.js';
+import { newRunId, reservePorts, type PortReservation } from './ports.js';
+import { emptyDiffWarning, formatRunPorts, formatRunPrelude, unversionedConfigWarning, type NamedPort } from './report.js';
 import { STEPS, createMergeBaseSession, customCheckStep, type GateStep, type StepContext } from './steps.js';
 import {
   DEFAULT_STEP_TIMEOUT_MS,
@@ -507,6 +511,38 @@ function headChangeReason(start: HeadSnapshot, repoRoot: string): string | undef
   return undefined;
 }
 
+type RunPortAssignment = {
+  readonly primaryPort: number;
+  readonly namedPorts: readonly NamedPort[];
+  readonly env: Readonly<Record<string, string>>;
+};
+
+function assignRunPorts(
+  runId: string,
+  portNames: readonly string[],
+  reservedPorts: readonly number[],
+): Result<RunPortAssignment> {
+  const [primaryPort, ...rest] = reservedPorts;
+  if (primaryPort === undefined || rest.length !== portNames.length) {
+    return err(`port reservation returned ${reservedPorts.length} port(s); expected ${1 + portNames.length}`);
+  }
+  const namedPorts: NamedPort[] = [];
+  const env: Record<string, string> = {
+    [PORT_ENV]: String(primaryPort),
+    [RUN_ID_ENV]: runId,
+  };
+  for (let index = 0; index < portNames.length; index += 1) {
+    const name = portNames[index];
+    const port = rest[index];
+    if (name === undefined || port === undefined) {
+      continue;
+    }
+    namedPorts.push({ name, port });
+    env[`${PORT_ENV_PREFIX}${name}`] = String(port);
+  }
+  return ok({ primaryPort, namedPorts, env });
+}
+
 export async function runGate(options: RunGateOptions): Promise<GateOutcome> {
   const processEnv = process.env;
   const resolvedHeap = resolveNodeHeap(options.nodeHeapMb, processEnv);
@@ -662,6 +698,7 @@ async function runGateWithHeap(
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'heimdall-run-'));
   let mergeBase: StepContext['mergeBase'] | undefined;
+  let portReservation: PortReservation | undefined;
   let tmpCleaned = false;
   const cleanupTmp = (): void => {
     if (tmpCleaned) {
@@ -675,6 +712,11 @@ async function runGateWithHeap(
     }
     try {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // Best-effort; never mask the gate outcome or throw in an exit hook.
+    }
+    try {
+      portReservation?.release();
     } catch {
       // Best-effort; never mask the gate outcome or throw in an exit hook.
     }
@@ -704,6 +746,38 @@ async function runGateWithHeap(
     process.on('exit', onProcessExit);
     exitHookInstalled = true;
 
+    const scopedGateError = (reason: string): GateOutcome =>
+      withConfigPath(
+        gateError(
+          reason,
+          base.value.spec,
+          [],
+          base.value.mergeBaseSha,
+          warnings,
+          scope.value,
+          base.value.sha,
+          base.value.headSha,
+        ),
+        configPath,
+        configCommit,
+      );
+
+    const runId = newRunId();
+    const reserved = await reservePorts(1 + config.ports.length, { runId });
+    if (!reserved.ok) {
+      return scopedGateError(reserved.error);
+    }
+    if (tmpCleaned) {
+      reserved.value.release();
+    } else {
+      portReservation = reserved.value;
+    }
+    const assigned = assignRunPorts(runId, config.ports, reserved.value.ports);
+    if (!assigned.ok) {
+      return scopedGateError(assigned.error);
+    }
+    log(formatRunPorts(runId, assigned.value.primaryPort, assigned.value.namedPorts));
+
     // Sibling files next to the used config (knip.json, eslint config, …) are
     // referenced as `$HEIMDALL_CONFIG_DIR/...`. Knip's merge-base run uses this same env.
     // GATE_* names are still set so older configs keep working.
@@ -716,6 +790,7 @@ async function runGateWithHeap(
       [LEGACY_TMP_ENV]: tmpDir,
       [CONFIG_DIR_ENV]: configDir,
       [LEGACY_CONFIG_DIR_ENV]: configDir,
+      ...assigned.value.env,
     };
     const steps: StepResult[] = [];
     // Teardown still runs after SIGINT/SIGTERM/SIGHUP so setup resources are not left up.

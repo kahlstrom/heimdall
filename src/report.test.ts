@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { emptyDiffWarning, exitCodeLabel, formatFinding, formatReport, formatRunPrelude, unversionedConfigWarning } from './report.js';
+import {
+  emptyDiffWarning,
+  exitCodeLabel,
+  formatFinding,
+  formatReport,
+  formatRunPorts,
+  formatRunPrelude,
+  unversionedConfigWarning,
+} from './report.js';
 import { EXIT_GATE_ERROR, EXIT_GREEN, EXIT_RED, type GateOutcome, type StepResult } from './types.js';
 
 const HEAD_SHA = 'fedcba9876543210fedcba9876543210fedcba98';
@@ -517,5 +525,52 @@ describe('custom checks reporting', () => {
     );
     expect(shortText).toContain('tests           pass');
     expect(shortText).toContain('custom:lint     pass');
+  });
+});
+
+describe('run ports formatting', () => {
+  it('GUARD: keeps formatRunPrelude and HEIMDALL SUMMARY byte-identical', () => {
+    expect(formatRunPrelude('main', FULL_MERGE_BASE_SHA, 2, 'cli')).toBe(
+      'base: main (from --base)\nmerge-base: 0123456\nchanged files: 2\n',
+    );
+    const outcome: GateOutcome = {
+      kind: 'green',
+      exitCode: EXIT_GREEN,
+      baseRef: 'main',
+      mergeBaseSha: FULL_MERGE_BASE_SHA,
+      headSha: HEAD_SHA,
+      baseSha: 'aaaabbbbccccddddeeeeffff0000111122223333',
+      changedFileCount: 2,
+      addedLineCount: 5,
+      nodeHeap: { kind: 'default' },
+      warnings: [],
+      steps: [{ kind: 'pass', name: 'tests' }],
+    };
+    expect(formatReport(outcome)).toBe(
+      [
+        '──────── HEIMDALL SUMMARY ────────',
+        'result:   GREEN',
+        'exit:     0',
+        'base:     main',
+        `head:     ${HEAD_SHA}`,
+        `commit:   ${FULL_MERGE_BASE_SHA}`,
+        'resolved: aaaabbbbccccddddeeeeffff0000111122223333',
+        'scope:    2 files, 5 added lines',
+        'node-heap: default',
+        'tests           pass',
+        '──────────────────────────────────',
+        '',
+      ].join('\n'),
+    );
+  });
+
+  it('CONTRACT: formats run-id and ports with PORT first and named ports without the HEIMDALL_PORT_ prefix', () => {
+    expect(formatRunPorts('a1b2c3d4', 51234)).toBe('run-id: a1b2c3d4\nports: PORT=51234\n');
+    expect(
+      formatRunPorts('a1b2c3d4', 51234, [
+        { name: 'DB', port: 51235 },
+        { name: 'REDIS', port: 51236 },
+      ]),
+    ).toBe('run-id: a1b2c3d4\nports: PORT=51234 DB=51235 REDIS=51236\n');
   });
 });

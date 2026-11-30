@@ -6,7 +6,16 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
 import { startGateCli } from './cli-start.js';
-import { CONFIG_DIR_ENV, DEPRECATED_CONFIG_WARNING, LEGACY_CONFIG_DIR_ENV, TMP_ENV, LEGACY_TMP_ENV } from './config.js';
+import {
+  CONFIG_DIR_ENV,
+  DEPRECATED_CONFIG_WARNING,
+  LEGACY_CONFIG_DIR_ENV,
+  LEGACY_TMP_ENV,
+  PORT_ENV,
+  PORT_ENV_PREFIX,
+  RUN_ID_ENV,
+  TMP_ENV,
+} from './config.js';
 import { runActiveCleanups, runCommand as realRunCommand, type RunCommandOptions } from './command.js';
 import { formatFinding, formatReport } from './report.js';
 import { runGate } from './runner.js';
@@ -2853,81 +2862,82 @@ describe('teardown interrupt bounds', () => {
   });
 });
 
-describe('runGate custom checks', () => {
-  function raceWithCompletion<T>(ready: Promise<T>, completion: Promise<unknown>): Promise<T> {
-    return Promise.race([
-      ready,
-      completion.then(() => {
-        throw new Error('gate finished before custom check signaled readiness');
-      }),
-    ]);
-  }
+function raceWithCompletion<T>(ready: Promise<T>, completion: Promise<unknown>, label = 'command'): Promise<T> {
+  return Promise.race([
+    ready,
+    completion.then(() => {
+      throw new Error(`gate finished before ${label} signaled readiness`);
+    }),
+  ]);
+}
 
-  function createTestCliRuntime() {
-    const emitter = new EventEmitter();
-    const stdout = new PassThrough();
-    const stderr = new PassThrough();
-    let stderrBuf = '';
-    stdout.resume();
-    stderr.setEncoding('utf8');
-    stderr.on('data', (chunk: string) => {
-      stderrBuf += chunk;
-    });
-    const exitCodes: number[] = [];
-    const proc: {
-      argv: string[];
-      cwd: () => string;
-      stdout: NodeJS.WritableStream;
-      stderr: NodeJS.WritableStream;
-      exitCode: number | string | null | undefined;
-      on(event: string, listener: (...args: unknown[]) => void): unknown;
-      off(event: string, listener: (...args: unknown[]) => void): unknown;
-      exit(code?: number): void;
-    } = {
-      argv: ['node', 'cli.js'],
-      cwd: () => '/tmp',
-      stdout,
-      stderr,
-      exitCode: undefined,
-      on: (event, listener) => emitter.on(event, listener),
-      off: (event, listener) => emitter.off(event, listener),
-      exit: (code) => {
-        if (typeof code === 'number') {
-          proc.exitCode = code;
-          exitCodes.push(code);
-        }
-      },
-    };
-    return {
-      proc,
-      emit: (event: string) => emitter.emit(event),
-      exitCodes,
-      stderrText: () => stderrBuf,
-    };
-  }
-
-  function killIfAlive(pid: number | undefined): void {
-    if (pid === undefined || !isProcessAlive(pid)) {
-      return;
-    }
-    try {
-      process.kill(pid, 'SIGKILL');
-    } catch {
-      // already gone
-    }
-  }
-
-  async function waitUntilGone(pid: number, timeoutMs = 10_000): Promise<void> {
-    const started = Date.now();
-    while (isProcessAlive(pid)) {
-      if (Date.now() - started > timeoutMs) {
-        throw new Error(`timed out waiting for pid ${pid} to exit`);
+function createTestCliRuntime() {
+  const emitter = new EventEmitter();
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  let stderrBuf = '';
+  stdout.resume();
+  stderr.setEncoding('utf8');
+  stderr.on('data', (chunk: string) => {
+    stderrBuf += chunk;
+  });
+  const exitCodes: number[] = [];
+  const proc: {
+    argv: string[];
+    cwd: () => string;
+    stdout: NodeJS.WritableStream;
+    stderr: NodeJS.WritableStream;
+    exitCode: number | string | null | undefined;
+    on(event: string, listener: (...args: unknown[]) => void): unknown;
+    off(event: string, listener: (...args: unknown[]) => void): unknown;
+    exit(code?: number): void;
+  } = {
+    argv: ['node', 'cli.js'],
+    cwd: () => '/tmp',
+    stdout,
+    stderr,
+    exitCode: undefined,
+    on: (event, listener) => emitter.on(event, listener),
+    off: (event, listener) => emitter.off(event, listener),
+    exit: (code) => {
+      if (typeof code === 'number') {
+        proc.exitCode = code;
+        exitCodes.push(code);
       }
-      await new Promise<void>((resolve) => {
-        setTimeout(resolve, 15);
-      });
-    }
+    },
+  };
+  return {
+    proc,
+    emit: (event: string) => emitter.emit(event),
+    exitCodes,
+    stderrText: () => stderrBuf,
+  };
+}
+
+function killIfAlive(pid: number | undefined): void {
+  if (pid === undefined || !isProcessAlive(pid)) {
+    return;
   }
+  try {
+    process.kill(pid, 'SIGKILL');
+  } catch {
+    // already gone
+  }
+}
+
+async function waitUntilGone(pid: number, timeoutMs = 10_000): Promise<void> {
+  const started = Date.now();
+  while (isProcessAlive(pid)) {
+    if (Date.now() - started > timeoutMs) {
+      throw new Error(`timed out waiting for pid ${pid} to exit`);
+    }
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 15);
+    });
+  }
+}
+
+describe('runGate custom checks', () => {
 
   async function runCustomChecks(custom: readonly unknown[]) {
     let outcome: Awaited<ReturnType<typeof runGate>> | undefined;
@@ -3256,5 +3266,505 @@ describe('runGate custom checks', () => {
         expect(outcome.reason).toMatch(/unknown key/);
       }
     }
+  });
+});
+
+describe('runGate per-run ports and run id', () => {
+  type PortEnvSnapshot = {
+    readonly port: string | undefined;
+    readonly runId: string | undefined;
+    readonly named: Readonly<Record<string, string | undefined>>;
+  };
+
+  async function withIsolatedTmpDir(
+    fn: (lockDir: string, tmpRoot: string) => Promise<void>,
+  ): Promise<void> {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'heimdall-port-run-'));
+    const lockDir = path.join(tmpRoot, 'heimdall-ports');
+    try {
+      await withProcessEnv({ TMPDIR: tmpRoot }, () => fn(lockDir, tmpRoot));
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  }
+
+  function listLockFiles(lockDir: string): string[] {
+    if (!fs.existsSync(lockDir)) {
+      return [];
+    }
+    return fs.readdirSync(lockDir).filter((entry) => entry.endsWith('.lock')).sort();
+  }
+
+  function snapshotPortEnv(env: NodeJS.ProcessEnv, names: readonly string[]): PortEnvSnapshot {
+    const named: Record<string, string | undefined> = {};
+    for (const name of names) {
+      named[name] = env[`${PORT_ENV_PREFIX}${name}`];
+    }
+    return {
+      port: env[PORT_ENV],
+      runId: env[RUN_ID_ENV],
+      named,
+    };
+  }
+
+  function expectValidPort(raw: string | undefined): number {
+    expect(raw).toMatch(/^\d+$/);
+    const num = Number(raw);
+    expect(Number.isInteger(num)).toBe(true);
+    expect(num).toBeGreaterThanOrEqual(1);
+    expect(num).toBeLessThanOrEqual(65535);
+    return num;
+  }
+
+  it('CONTRACT: gives setup, normal step, knip baseline, custom check, and teardown identical HEIMDALL_PORT, HEIMDALL_PORT_<NAME>, and HEIMDALL_RUN_ID while overriding parent env', async () => {
+    expect(PORT_ENV).toBe('HEIMDALL_PORT');
+    expect(PORT_ENV_PREFIX).toBe('HEIMDALL_PORT_');
+    expect(RUN_ID_ENV).toBe('HEIMDALL_RUN_ID');
+
+    await withIsolatedTmpDir(async (lockDir) => {
+      await seededRepo(
+        async (repo) => {
+          const names = ['DB', 'REDIS'] as const;
+          const seen: Array<{ readonly label: string; readonly env: PortEnvSnapshot }> = [];
+          let locksDuringTeardown: string[] = [];
+
+          await withProcessEnv(
+            {
+              [PORT_ENV]: '1',
+              [`${PORT_ENV_PREFIX}DB`]: '2',
+              [`${PORT_ENV_PREFIX}REDIS`]: '3',
+              [RUN_ID_ENV]: 'stale-id',
+            },
+            async () => {
+              const outcome = await runGate({
+                cwd: repo,
+                runCommand: async (command, cwd, env) => {
+                  const isBase = isBaselineCwd(cwd, repo);
+                  const label = isBase ? `${command}:baseline` : command;
+                  seen.push({ label, env: snapshotPortEnv(env, names) });
+
+                  if (command === 'knip --reporter json') {
+                    if (isBase) {
+                      return result({ exitCode: 0, stdout: JSON.stringify({ files: [], issues: [] }) });
+                    }
+                    return result({
+                      exitCode: 1,
+                      stdout: JSON.stringify({
+                        files: [],
+                        issues: [{ file: 'src/new.ts', exports: [{ name: 'value', line: 1 }] }],
+                      }),
+                    });
+                  }
+                  if (command === 'echo down') {
+                    locksDuringTeardown = listLockFiles(lockDir);
+                  }
+                  return result({ exitCode: 0, stdout: 'ok\n' });
+                },
+              });
+
+              expect(outcome.kind).toBe('red');
+              expect(outcome.exitCode).toBe(1);
+            },
+          );
+
+          expect(seen.map((entry) => entry.label)).toEqual([
+            'echo up',
+            'npm test',
+            'knip --reporter json',
+            'knip --reporter json:baseline',
+            'run-smoke',
+            'echo down',
+          ]);
+
+          const first = seen[0]?.env;
+          expect(first).toBeDefined();
+          if (first === undefined) {
+            return;
+          }
+          expect(first.runId).toMatch(/^[0-9a-f]{8}$/);
+          expect(first.runId).not.toBe('stale-id');
+
+          const primaryPort = expectValidPort(first.port);
+          const dbPort = expectValidPort(first.named.DB);
+          const redisPort = expectValidPort(first.named.REDIS);
+          expect(new Set([primaryPort, dbPort, redisPort]).size).toBe(3);
+          expect(primaryPort).not.toBe(1);
+          expect(dbPort).not.toBe(2);
+          expect(redisPort).not.toBe(3);
+
+          for (const entry of seen) {
+            expect(entry.env).toEqual(first);
+          }
+
+          expect(locksDuringTeardown).toEqual(
+            [`${primaryPort}.lock`, `${dbPort}.lock`, `${redisPort}.lock`].sort(),
+          );
+          expect(listLockFiles(lockDir)).toEqual([]);
+        },
+        {
+          ports: ['DB', 'REDIS'],
+          setup: ['echo up'],
+          steps: {
+            tests: { command: 'npm test' },
+            knip: { command: 'knip --reporter json' },
+            custom: [{ name: 'smoke', command: 'run-smoke' }],
+          },
+          teardown: ['echo down'],
+        },
+      );
+    });
+  });
+
+  it('CONTRACT: turns a port reservation error into a GATE ERROR with its message and skips setup and steps', async () => {
+    await withIsolatedTmpDir(async (lockDir, tmpRoot) => {
+      // A regular file at `<TMPDIR>/heimdall-ports` causes real `reservePorts` mkdirSync to fail.
+      fs.writeFileSync(lockDir, 'not-a-directory');
+
+      await seededRepo(
+        async (repo) => {
+          const ran: string[] = [];
+          const outcome = await runGate({
+            cwd: repo,
+            runCommand: async (command) => {
+              ran.push(command);
+              return result({ exitCode: 0, stdout: 'ok\n' });
+            },
+          });
+
+          expect(outcome.kind).toBe('error');
+          expect(outcome.exitCode).toBe(2);
+          if (outcome.kind === 'error') {
+            expect(outcome.reason).toContain('failed to create port lock directory');
+            expect(outcome.reason).toContain(lockDir);
+          }
+          expect(ran).toEqual([]);
+          const leftoverTmpDirs = fs
+            .readdirSync(tmpRoot)
+            .filter((entry) => entry.startsWith('heimdall-run-'));
+          expect(leftoverTmpDirs).toEqual([]);
+        },
+        {
+          ports: ['DB'],
+          setup: ['echo up'],
+          steps: { tests: { command: 'npm test' } },
+          teardown: ['echo down'],
+        },
+      );
+    });
+  });
+
+  it('CONTRACT: gives two overlapping runGate calls disjoint ports and different run ids', async () => {
+    await withIsolatedTmpDir(async (lockDir) => {
+      await seededRepo(
+        async (repo) => {
+          let arrived = 0;
+          let markBothActive!: () => void;
+          let releaseBoth!: () => void;
+          const bothActive = new Promise<void>((resolve) => {
+            markBothActive = resolve;
+          });
+          const proceed = new Promise<void>((resolve) => {
+            releaseBoth = resolve;
+          });
+
+          const snapshots: PortEnvSnapshot[] = [];
+          const runOne = () =>
+            runGate({
+              cwd: repo,
+              runCommand: async (command, cwd, env) => {
+                snapshots.push(snapshotPortEnv(env, ['DB']));
+                arrived += 1;
+                if (arrived === 2) {
+                  markBothActive();
+                }
+                await proceed;
+                return result({ exitCode: 0, stdout: 'ok\n' });
+              },
+            });
+
+          const firstPending = runOne();
+          const secondPending = runOne();
+          try {
+            await raceWithCompletion(bothActive, Promise.all([firstPending, secondPending]), 'overlapping runs');
+            expect(snapshots).toHaveLength(2);
+            const [a, b] = snapshots;
+            expect(a).toBeDefined();
+            expect(b).toBeDefined();
+            if (a === undefined || b === undefined) {
+              return;
+            }
+            expect(a.runId).toMatch(/^[0-9a-f]{8}$/);
+            expect(b.runId).toMatch(/^[0-9a-f]{8}$/);
+            expect(a.runId).not.toBe(b.runId);
+
+            const ports = [
+              expectValidPort(a.port),
+              expectValidPort(a.named.DB),
+              expectValidPort(b.port),
+              expectValidPort(b.named.DB),
+            ];
+            expect(new Set(ports).size).toBe(4);
+            expect(listLockFiles(lockDir)).toEqual(ports.map((port) => `${port}.lock`).sort());
+          } finally {
+            releaseBoth();
+          }
+
+          const [outcomeA, outcomeB] = await Promise.all([firstPending, secondPending]);
+          expect(outcomeA.kind).toBe('green');
+          expect(outcomeB.kind).toBe('green');
+          expect(listLockFiles(lockDir)).toEqual([]);
+        },
+        {
+          ports: ['DB'],
+          steps: { tests: { command: 'npm test' } },
+        },
+      );
+    });
+  });
+
+  it('CONTRACT: keeps ports reserved through teardown and releases locks on green, red, failing-setup GATE ERROR, and interrupt paths', async () => {
+    const modes = ['green', 'red', 'setup-error', 'interrupt'] as const;
+
+    for (const mode of modes) {
+      await withIsolatedTmpDir(async (lockDir) => {
+        await seededRepo(
+          async (repo) => {
+            const abort = new AbortController();
+            let teardownLocks: string[] = [];
+            let expectedLocks: string[] = [];
+            let teardownRunId: string | undefined;
+
+            const outcome = await runGate({
+              cwd: repo,
+              abortSignal: abort.signal,
+              runCommand: async (command, cwd, env) => {
+                const snap = snapshotPortEnv(env, ['DB']);
+                if (expectedLocks.length === 0 && snap.port !== undefined && snap.named.DB !== undefined) {
+                  expectedLocks = [`${snap.port}.lock`, `${snap.named.DB}.lock`].sort();
+                }
+                if (command === 'setup-cmd') {
+                  return mode === 'setup-error'
+                    ? result({ exitCode: 1, stderr: 'setup failed\n' })
+                    : result({ exitCode: 0, stdout: 'up\n' });
+                }
+                if (command === 'custom-check') {
+                  if (mode === 'interrupt') {
+                    abort.abort('SIGTERM');
+                    return result({ exitCode: null, signal: 'SIGTERM' });
+                  }
+                  return mode === 'red'
+                    ? result({ exitCode: 1, stderr: 'check failed\n' })
+                    : result({ exitCode: 0, stdout: 'ok\n' });
+                }
+                if (command === 'teardown-cmd') {
+                  teardownRunId = snap.runId;
+                  teardownLocks = listLockFiles(lockDir);
+                  for (const lock of teardownLocks) {
+                    const parsed: unknown = JSON.parse(fs.readFileSync(path.join(lockDir, lock), 'utf8'));
+                    expect(parsed).toEqual({ pid: process.pid, runId: teardownRunId });
+                  }
+                }
+                return result({ exitCode: 0, stdout: 'down\n' });
+              },
+            });
+
+            if (mode === 'green') {
+              expect(outcome.kind).toBe('green');
+            } else if (mode === 'red') {
+              expect(outcome.kind).toBe('red');
+            } else {
+              expect(outcome.kind).toBe('error');
+            }
+            expect(expectedLocks).toHaveLength(2);
+            expect(teardownLocks).toEqual(expectedLocks);
+            expect(listLockFiles(lockDir)).toEqual([]);
+          },
+          {
+            ports: ['DB'],
+            setup: ['setup-cmd'],
+            steps: { 'line-checks': false, custom: [{ name: 'check', command: 'custom-check' }] },
+            teardown: ['teardown-cmd'],
+          },
+        );
+      });
+    }
+  });
+
+  it('CONTRACT: releases port locks synchronously on the second-signal forceCleanup path', async () => {
+    await withIsolatedTmpDir(async (lockDir) => {
+      await seededRepo(
+        async (repo) => {
+          const pidFile = path.join(repo, 'port-force.pid');
+          await withProcessEnv({ PORT_FORCE_PID_FILE: pidFile }, async () => {
+            const runtime = createTestCliRuntime();
+            const done = startGateCli({
+              proc: runtime.proc,
+              argv: [],
+              cwd: repo,
+            });
+
+            let pid: number | undefined;
+            try {
+              pid = Number(await raceWithCompletion(waitForFile(pidFile, 10_000), done, 'force-path check'));
+              expect(isProcessAlive(pid)).toBe(true);
+              expect(listLockFiles(lockDir)).toHaveLength(2);
+
+              // First signal stays graceful while child ignores SIGTERM; port locks remain held.
+              runtime.emit('SIGINT');
+              expect(listLockFiles(lockDir)).toHaveLength(2);
+
+              // Second signal invokes forceCleanup synchronously, removing port locks immediately.
+              runtime.emit('SIGTERM');
+              expect(listLockFiles(lockDir)).toEqual([]);
+              expect(runtime.exitCodes).toEqual([2]);
+
+              await done;
+              await waitUntilGone(pid);
+              expect(isProcessAlive(pid)).toBe(false);
+              expect(listLockFiles(lockDir)).toEqual([]);
+            } finally {
+              killIfAlive(pid);
+              await done;
+            }
+          });
+        },
+        {
+          ports: ['DB'],
+          steps: {
+            'line-checks': false,
+            custom: [
+              {
+                name: 'hold',
+                command: nodeCommand(atomicPidSnippet('PORT_FORCE_PID_FILE', { ignoreSigterm: true })),
+                timeoutMs: 30_000,
+              },
+            ],
+          },
+        },
+      );
+    });
+  });
+
+  it('CONTRACT: releases port locks synchronously when the process exit hook fires without finally', async () => {
+    await withIsolatedTmpDir(async (lockDir) => {
+      await seededRepo(
+        async (repo) => {
+          const before = process.listeners('exit');
+          let locksBeforeHook: string[] = [];
+          let locksRightAfterHook: string[] = ['sentinel'];
+
+          const outcome = await runGate({
+            cwd: repo,
+            runCommand: async () => {
+              locksBeforeHook = listLockFiles(lockDir);
+              const added = process.listeners('exit').filter((listener) => !before.includes(listener));
+              expect(added).toHaveLength(1);
+              added[0]?.(2);
+              locksRightAfterHook = listLockFiles(lockDir);
+              return result({ exitCode: 0, stdout: 'ok\n' });
+            },
+          });
+
+          expect(outcome.kind).toBe('green');
+          expect(locksBeforeHook).toHaveLength(2);
+          expect(locksRightAfterHook).toEqual([]);
+          expect(listLockFiles(lockDir)).toEqual([]);
+          expect(process.listeners('exit')).toEqual(before);
+        },
+        {
+          ports: ['DB'],
+          steps: { tests: { command: 'npm test' } },
+        },
+      );
+    });
+  });
+
+  it('CONTRACT: logs run-id and ports via log after prelude and before setup without changing HEIMDALL SUMMARY', async () => {
+    await withIsolatedTmpDir(async () => {
+      await seededRepo(
+        async (repo) => {
+          const events: string[] = [];
+          let captured: PortEnvSnapshot | undefined;
+          const outcome = await runGate({
+            cwd: repo,
+            log: (text) => events.push(`log:${text}`),
+            runCommand: async (command, cwd, env) => {
+              events.push(`cmd:${command}`);
+              if (captured === undefined) {
+                captured = snapshotPortEnv(env, ['DB', 'WEB']);
+              }
+              return result({ exitCode: 0, stdout: 'ok\n' });
+            },
+          });
+
+          expect(outcome.kind).toBe('green');
+          expect(captured).toBeDefined();
+          if (captured === undefined) {
+            return;
+          }
+          const expectedLog = `run-id: ${captured.runId}\nports: PORT=${captured.port} DB=${captured.named.DB} WEB=${captured.named.WEB}\n`;
+          const preludeIndex = events.findIndex((entry) => entry.startsWith('log:base:'));
+          const portsIndex = events.indexOf(`log:${expectedLog}`);
+          const setupIndex = events.indexOf('cmd:echo up');
+          expect(preludeIndex).toBeGreaterThanOrEqual(0);
+          expect(portsIndex).toBeGreaterThan(preludeIndex);
+          expect(setupIndex).toBeGreaterThan(portsIndex);
+
+          const report = formatReport(outcome);
+          expect(report).not.toMatch(/^run-id:/m);
+          expect(report).not.toMatch(/^ports:/m);
+        },
+        {
+          ports: ['DB', 'WEB'],
+          setup: ['echo up'],
+          steps: { tests: { command: 'npm test' } },
+        },
+      );
+    });
+  });
+
+  it('CONTRACT: assigns HEIMDALL_PORT and HEIMDALL_RUN_ID and logs PORT even when config.ports is omitted', async () => {
+    await withIsolatedTmpDir(async (lockDir) => {
+      await seededRepo(async (repo) => {
+        const logs: string[] = [];
+        let seen: PortEnvSnapshot | undefined;
+        let locksDuringStep: string[] = [];
+        const outcome = await runGate({
+          cwd: repo,
+          log: (text) => logs.push(text),
+          runCommand: async (command, cwd, env) => {
+            seen = snapshotPortEnv(env, []);
+            locksDuringStep = listLockFiles(lockDir);
+            return result({ exitCode: 0, stdout: 'ok\n' });
+          },
+        });
+
+        expect(outcome.kind).toBe('green');
+        expect(seen).toBeDefined();
+        if (seen === undefined) {
+          return;
+        }
+        expect(seen.runId).toMatch(/^[0-9a-f]{8}$/);
+        const primaryPort = expectValidPort(seen.port);
+        expect(locksDuringStep).toEqual([`${primaryPort}.lock`]);
+        expect(listLockFiles(lockDir)).toEqual([]);
+        expect(logs.join('')).toContain(`run-id: ${seen.runId}\nports: PORT=${primaryPort}\n`);
+      });
+    });
+  });
+
+  it('GUARD: preserves existing runGate green verdict and HEIMDALL SUMMARY structure when ports are not configured', async () => {
+    await withIsolatedTmpDir(async () => {
+      await seededRepo(async (repo) => {
+        const outcome = await runGate({ cwd: repo, ...mockPass() });
+        expect(outcome.kind).toBe('green');
+        expect(outcome.exitCode).toBe(0);
+        const report = formatReport(outcome);
+        expect(report).toMatch(/result:\s+GREEN/);
+        expect(report).toMatch(/tests\s+pass/);
+        expect(report).not.toMatch(/^run-id:/m);
+        expect(report).not.toMatch(/^ports:/m);
+      });
+    });
   });
 });
