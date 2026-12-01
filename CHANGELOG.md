@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Export `HEIMDALL_BASE_REF` (the resolved comparison base spec, matching the
+  `base:` line) and `HEIMDALL_MERGE_BASE` (the full computed merge-base sha) to
+  every command Heimdall runs (`setup`, built-in steps, merge-base baseline runs
+  including `knip` and `knip-production`, `steps.custom`, and `teardown`),
+  always overriding same-named variables inherited from the parent environment
+  with no `GATE_*` aliases.
+
 ### Changed
 
 - Fail fast at CLI startup (`src/cli-start.ts`) with a `GATE ERROR` (exit `2`)

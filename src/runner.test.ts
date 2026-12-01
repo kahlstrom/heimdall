@@ -7,10 +7,12 @@ import { PassThrough } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
 import { startGateCli } from './cli-start.js';
 import {
+  BASE_REF_ENV,
   CONFIG_DIR_ENV,
   DEPRECATED_CONFIG_WARNING,
   LEGACY_CONFIG_DIR_ENV,
   LEGACY_TMP_ENV,
+  MERGE_BASE_ENV,
   PORT_ENV,
   PORT_ENV_PREFIX,
   RUN_ID_ENV,
@@ -3781,5 +3783,274 @@ describe('runGate per-run ports and run id', () => {
     const lockDir = path.join(isolatedTmp, 'heimdall-ports');
     expect(fs.existsSync(lockDir)).toBe(true);
     expect(fs.readdirSync(lockDir)).toEqual([]);
+  });
+});
+
+describe('runGate base environment variables', () => {
+  type BaseEnvSnapshot = {
+    readonly baseRef: string | undefined;
+    readonly mergeBase: string | undefined;
+    readonly gateBaseRef: string | undefined;
+    readonly gateMergeBase: string | undefined;
+    readonly hasGateBaseRef: boolean;
+    readonly hasGateMergeBase: boolean;
+  };
+
+  function snapshotBaseEnv(env: NodeJS.ProcessEnv): BaseEnvSnapshot {
+    return {
+      baseRef: env.HEIMDALL_BASE_REF,
+      mergeBase: env.HEIMDALL_MERGE_BASE,
+      gateBaseRef: env.GATE_BASE_REF,
+      gateMergeBase: env.GATE_MERGE_BASE,
+      hasGateBaseRef: 'GATE_BASE_REF' in env,
+      hasGateMergeBase: 'GATE_MERGE_BASE' in env,
+    };
+  }
+
+  function mergeBaseSha(repo: string, ref: string): string {
+    return git(repo, ['merge-base', ref, 'HEAD']).trim();
+  }
+
+  function knipFindingResult(isBase: boolean) {
+    if (isBase) {
+      return result({ exitCode: 0, stdout: JSON.stringify({ files: [], issues: [] }) });
+    }
+    return result({
+      exitCode: 1,
+      stdout: JSON.stringify({
+        files: [],
+        issues: [{ file: 'src/new.ts', exports: [{ name: 'value', line: 1 }] }],
+      }),
+    });
+  }
+
+  async function assertConsumerBaseEnv(
+    gateConfig: unknown,
+    targetCommand: string,
+  ): Promise<void> {
+    await seededRepo(async (repo) => {
+      const expectedMergeBase = mergeBaseSha(repo, 'main');
+      let seen: BaseEnvSnapshot | undefined;
+      const outcome = await runGate({
+        cwd: repo,
+        runCommand: async (command, cwd, env) => {
+          if (command === targetCommand) {
+            seen = snapshotBaseEnv(env);
+          }
+          return result({ exitCode: 0, stdout: 'ok\n' });
+        },
+      });
+      expect(outcome.kind).toBe('green');
+      expect(seen?.baseRef).toBe('main');
+      expect(seen?.mergeBase).toBe(expectedMergeBase);
+    }, gateConfig);
+  }
+
+  async function assertKnipBaselineBaseEnv(
+    stepKey: 'knip' | 'knip-production',
+    targetCommand: string,
+  ): Promise<void> {
+    await seededRepo(
+      async (repo) => {
+        const expectedMergeBase = mergeBaseSha(repo, 'main');
+        let baselineEnv: BaseEnvSnapshot | undefined;
+        const outcome = await runGate({
+          cwd: repo,
+          runCommand: async (command, cwd, env) => {
+            const isBase = isBaselineCwd(cwd, repo);
+            if (command === targetCommand) {
+              if (isBase) {
+                baselineEnv = snapshotBaseEnv(env);
+              }
+              return knipFindingResult(isBase);
+            }
+            return result({ exitCode: 0, stdout: 'ok\n' });
+          },
+        });
+        expect(outcome.kind).toBe('red');
+        expect(baselineEnv?.baseRef).toBe('main');
+        expect(baselineEnv?.mergeBase).toBe(expectedMergeBase);
+      },
+      {
+        steps: { [stepKey]: { command: targetCommand } },
+      },
+    );
+  }
+
+  it('CONTRACT: exports BASE_REF_ENV and MERGE_BASE_ENV matching the base: prelude across --base, config baseRef, and auto-resolved refs', async () => {
+    expect(BASE_REF_ENV).toBe('HEIMDALL_BASE_REF');
+    expect(MERGE_BASE_ENV).toBe('HEIMDALL_MERGE_BASE');
+
+    await withTempRepo(async (repo) => {
+      writeRepoFile(repo, 'src/base.ts', 'export const base = 1;\n');
+      writeGateConfig(repo, PASSING_TESTS_CONFIG);
+      commitAll(repo, 'main base');
+
+      git(repo, ['checkout', '-q', '-b', 'parent']);
+      writeRepoFile(repo, 'src/parent.ts', 'export const parent = 1;\n');
+      commitAll(repo, 'parent commit');
+
+      git(repo, ['checkout', '-q', '-b', 'feat', '--track', 'parent']);
+      writeRepoFile(repo, 'src/feat.ts', 'export const feat = 1;\n');
+      commitAll(repo, 'feat commit');
+
+      const expectedMainBase = mergeBaseSha(repo, 'main');
+      const expectedParentBase = mergeBaseSha(repo, 'parent');
+      expect(expectedParentBase).not.toBe(expectedMainBase);
+
+      const runWithCapture = async (options: { readonly baseRef?: string }) => {
+        const logs: string[] = [];
+        let seen: BaseEnvSnapshot | undefined;
+        const outcome = await runGate({
+          cwd: repo,
+          ...(options.baseRef !== undefined ? { baseRef: options.baseRef } : {}),
+          log: (text) => logs.push(text),
+          runCommand: async (command, cwd, env) => {
+            seen = snapshotBaseEnv(env);
+            return result({ exitCode: 0, stdout: 'ok\n' });
+          },
+        });
+        expect(outcome.kind).toBe('green');
+        const preludeBaseLine = logs
+          .join('')
+          .split('\n')
+          .find((line) => line.startsWith('base: '));
+        return { seen, preludeBaseLine };
+      };
+
+      // 1. CLI --base wins over auto-resolved upstream.
+      const cliRun = await runWithCapture({ baseRef: 'main' });
+      expect(cliRun.preludeBaseLine).toBe('base: main (from --base)');
+      expect(cliRun.seen?.baseRef).toBe('main');
+      expect(cliRun.seen?.mergeBase).toBe(expectedMainBase);
+      expect(cliRun.seen?.mergeBase).toMatch(/^[0-9a-f]{40}$/);
+
+      // 2. Auto-resolved tracked upstream when neither --base nor config baseRef is set.
+      const upstreamRun = await runWithCapture({});
+      expect(upstreamRun.preludeBaseLine).toBe('base: parent (from upstream)');
+      expect(upstreamRun.seen?.baseRef).toBe('parent');
+      expect(upstreamRun.seen?.mergeBase).toBe(expectedParentBase);
+
+      // 3. Config baseRef wins over auto-resolved upstream.
+      writeGateConfig(repo, { ...PASSING_TESTS_CONFIG, baseRef: 'main' });
+      let configRun: Awaited<ReturnType<typeof runWithCapture>> | undefined;
+      await withProcessEnv({ HEIMDALL_ALLOW_CONFIG_CHANGE: '1' }, async () => {
+        configRun = await runWithCapture({});
+      });
+      expect(configRun?.preludeBaseLine).toBe('base: main (from config)');
+      expect(configRun?.seen?.baseRef).toBe('main');
+      expect(configRun?.seen?.mergeBase).toBe(expectedMainBase);
+
+      // 4. Fallback to main when neither --base, config baseRef, nor upstream is set.
+      writeGateConfig(repo, PASSING_TESTS_CONFIG);
+      git(repo, ['branch', '--unset-upstream']);
+      const fallbackRun = await runWithCapture({});
+      expect(fallbackRun.preludeBaseLine).toBe('base: main (fallback)');
+      expect(fallbackRun.seen?.baseRef).toBe('main');
+      expect(fallbackRun.seen?.mergeBase).toBe(expectedMainBase);
+    });
+  });
+
+  it('CONTRACT: exposes exact HEIMDALL_BASE_REF and HEIMDALL_MERGE_BASE to setup', async () => {
+    await assertConsumerBaseEnv(
+      {
+        setup: ['echo setup'],
+        steps: { tests: { command: 'npm test' } },
+      },
+      'echo setup',
+    );
+  });
+
+  it('CONTRACT: exposes exact HEIMDALL_BASE_REF and HEIMDALL_MERGE_BASE to built-in steps', async () => {
+    await assertConsumerBaseEnv(PASSING_TESTS_CONFIG, 'npm test');
+  });
+
+  it('CONTRACT: exposes exact HEIMDALL_BASE_REF and HEIMDALL_MERGE_BASE to steps.custom', async () => {
+    await assertConsumerBaseEnv(
+      {
+        steps: {
+          custom: [{ name: 'base-check', command: 'run-custom-check' }],
+        },
+      },
+      'run-custom-check',
+    );
+  });
+
+  it('CONTRACT: exposes exact HEIMDALL_BASE_REF and HEIMDALL_MERGE_BASE to teardown', async () => {
+    await assertConsumerBaseEnv(
+      {
+        steps: { tests: { command: 'npm test' } },
+        teardown: ['echo teardown'],
+      },
+      'echo teardown',
+    );
+  });
+
+  it('CONTRACT: exposes exact HEIMDALL_BASE_REF and HEIMDALL_MERGE_BASE to knip merge-base baseline run', async () => {
+    await assertKnipBaselineBaseEnv('knip', 'knip --reporter json');
+  });
+
+  it('CONTRACT: exposes exact HEIMDALL_BASE_REF and HEIMDALL_MERGE_BASE to knip-production merge-base baseline run', async () => {
+    await assertKnipBaselineBaseEnv('knip-production', 'knip --production --reporter json');
+  });
+
+  it('CONTRACT: overrides inherited HEIMDALL_BASE_REF and HEIMDALL_MERGE_BASE and adds no GATE_* aliases', async () => {
+    await seededRepo(async (repo) => {
+      const expectedMergeBase = mergeBaseSha(repo, 'main');
+      const staleSha = '0'.repeat(40);
+      let seen: BaseEnvSnapshot | undefined;
+      await withProcessEnv(
+        {
+          HEIMDALL_BASE_REF: 'stale-parent-ref',
+          HEIMDALL_MERGE_BASE: staleSha,
+          GATE_BASE_REF: undefined,
+          GATE_MERGE_BASE: undefined,
+        },
+        async () => {
+          const outcome = await runGate({
+            cwd: repo,
+            runCommand: async (command, cwd, env) => {
+              seen = snapshotBaseEnv(env);
+              return result({ exitCode: 0, stdout: 'ok\n' });
+            },
+          });
+          expect(outcome.kind).toBe('green');
+        },
+      );
+      expect(seen?.baseRef).toBe('main');
+      expect(seen?.baseRef).not.toBe('stale-parent-ref');
+      expect(seen?.mergeBase).toBe(expectedMergeBase);
+      expect(seen?.mergeBase).not.toBe(staleSha);
+      expect(seen?.hasGateBaseRef).toBe(false);
+      expect(seen?.hasGateMergeBase).toBe(false);
+      expect(seen?.gateBaseRef).toBeUndefined();
+      expect(seen?.gateMergeBase).toBeUndefined();
+    });
+  });
+
+  it('GUARD: preserves prelude and HEIMDALL SUMMARY output without adding base env lines', async () => {
+    await seededRepo(async (repo) => {
+      const expectedMergeBase = mergeBaseSha(repo, 'main');
+      const logs: string[] = [];
+      const outcome = await runGate({
+        cwd: repo,
+        log: (text) => logs.push(text),
+        ...mockPass(),
+      });
+      expect(outcome.kind).toBe('green');
+      const prelude = logs.join('');
+      expect(prelude).toContain(
+        `base: main (fallback)\nmerge-base: ${expectedMergeBase.slice(0, 7)}\nchanged files: 1\n`,
+      );
+      expect(prelude).not.toContain('HEIMDALL_BASE_REF');
+      expect(prelude).not.toContain('HEIMDALL_MERGE_BASE');
+
+      const report = formatReport(outcome);
+      expect(report).toMatch(/result:\s+GREEN/);
+      expect(report).toContain('base:     main');
+      expect(report).toContain(`commit:   ${expectedMergeBase}`);
+      expect(report).not.toContain('HEIMDALL_BASE_REF');
+      expect(report).not.toContain('HEIMDALL_MERGE_BASE');
+    });
   });
 });

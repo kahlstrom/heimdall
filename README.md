@@ -317,7 +317,8 @@ Built-in. No command.
 
 Optional array of repo-defined pass/fail command checks (default `[]`). Each
 entry runs in the repo root on the live tree, with `HEIMDALL_TMP`,
-`HEIMDALL_CONFIG_DIR`, `HEIMDALL_PORT`, `HEIMDALL_RUN_ID`, and any
+`HEIMDALL_CONFIG_DIR`, `HEIMDALL_BASE_REF`, `HEIMDALL_MERGE_BASE`,
+`HEIMDALL_PORT`, `HEIMDALL_RUN_ID`, and any
 `HEIMDALL_PORT_<NAME>` set, **after** the built-in steps (after `line-checks`),
 in declared order. Each entry is reported as `custom:<name>` in the summary
 and counts toward the "at least one step must be enabled" rule.
@@ -543,6 +544,8 @@ Unknown flags are a GATE ERROR.
 | `GATE_CONFIG_DIR` | Deprecated alias; still set so older commands keep working. |
 | `HEIMDALL_TMP` | Set by Heimdall: per-run temp directory (deleted afterwards). |
 | `GATE_TMP` | Deprecated alias; still set. |
+| `HEIMDALL_BASE_REF` | Always set by Heimdall: the resolved comparison base spec (`--base`, else config `baseRef`, else the auto-resolved ref — matching the `base:` line). Overrides any inherited value. |
+| `HEIMDALL_MERGE_BASE` | Always set by Heimdall: the full computed merge-base commit sha against which this run is compared. Overrides any inherited value. |
 | `HEIMDALL_PORT` | Always set by Heimdall: a free localhost TCP port reserved for this run. Overrides any inherited value. |
 | `HEIMDALL_PORT_<NAME>` | Set by Heimdall for each `<NAME>` listed in top-level `ports`: an additional distinct free localhost TCP port for this run. Overrides any inherited value. |
 | `HEIMDALL_RUN_ID` | Always set by Heimdall: an 8-character lowercase hex id unique to this run. Overrides any inherited value. |
@@ -555,6 +558,13 @@ Unknown flags are a GATE ERROR.
 Using a `GATE_*` name without the matching `HEIMDALL_*` name prints a one-line
 deprecation warning. Using `gate.config.json` instead of
 `heimdall.config.json` does the same.
+
+`HEIMDALL_BASE_REF` and `HEIMDALL_MERGE_BASE` are set on every run once the base
+ref and merge-base have been resolved (before `setup` runs), always override
+same-named variables inherited from the parent environment, and are visible to
+every command Heimdall runs (`setup`, all enabled built-in steps, merge-base
+baseline runs including `knip` and `knip-production`, `steps.custom`, and
+`teardown`) with no `GATE_*` aliases.
 
 `HEIMDALL_PORT`, `HEIMDALL_RUN_ID`, and any configured `HEIMDALL_PORT_<NAME>`
 are always set by Heimdall, always override same-named variables inherited from

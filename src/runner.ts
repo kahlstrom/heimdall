@@ -18,12 +18,14 @@ import {
 import {
   ALLOW_CONFIG_CHANGE_ENV,
   ALLOW_WIDE_ENV,
+  BASE_REF_ENV,
   CONFIG_DIR_ENV,
   DEPRECATED_CONFIG_WARNING,
   LEGACY_ALLOW_CONFIG_CHANGE_ENV,
   LEGACY_ALLOW_WIDE_ENV,
   LEGACY_CONFIG_DIR_ENV,
   LEGACY_TMP_ENV,
+  MERGE_BASE_ENV,
   PORT_ENV,
   PORT_ENV_PREFIX,
   RUN_ID_ENV,
@@ -790,6 +792,8 @@ async function runGateWithHeap(
       [LEGACY_TMP_ENV]: tmpDir,
       [CONFIG_DIR_ENV]: configDir,
       [LEGACY_CONFIG_DIR_ENV]: configDir,
+      [BASE_REF_ENV]: base.value.spec,
+      [MERGE_BASE_ENV]: base.value.mergeBaseSha,
       ...assigned.value.env,
     };
     const steps: StepResult[] = [];
