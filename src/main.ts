@@ -1,11 +1,29 @@
 /**
  * CLI argument handling. Unknown flags are GATE ERROR, not a crash.
  */
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { formatReport } from './report.js';
 import { parseNodeHeapMb, runGate } from './runner.js';
-import { EXIT_GATE_ERROR, EXIT_GREEN, errorMessage, type ExitCode } from './types.js';
+import {
+  EXIT_GATE_ERROR,
+  EXIT_GREEN,
+  err,
+  errorMessage,
+  isRecord,
+  ok,
+  type ExitCode,
+  type Result,
+} from './types.js';
 
-export const HELP = `Usage: heimdall [--config <path>] [--cwd <path>] [--base <ref>] [--allow-wide] [--node-heap <mb>]
+const PACKAGE_JSON_PATH = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '..',
+  'package.json',
+);
+
+export const HELP = `Usage: heimdall [--config <path>] [--cwd <path>] [--base <ref>] [--allow-wide] [--node-heap <mb>] [-v | --version] [-h | --help]
 
 Run Heimdall, the shared quality gate, from inside a target git repo.
 
@@ -24,6 +42,7 @@ Run Heimdall, the shared quality gate, from inside a target git repo.
                     (same as HEIMDALL_ALLOW_WIDE=1)
   --node-heap <mb>  append --max-old-space-size=<mb> to child NODE_OPTIONS
                     (positive integer; overrides HEIMDALL_NODE_HEAP_MB)
+  -v, --version     print version and exit
   -h, --help        show this help
 
 Exit codes:
@@ -39,6 +58,7 @@ export type CliIo = {
 
 export type ParsedArgs =
   | { readonly kind: 'help' }
+  | { readonly kind: 'version' }
   | {
       readonly kind: 'run';
       readonly cwd?: string;
@@ -83,6 +103,25 @@ function readFlagValue(
   return { kind: 'miss' };
 }
 
+function readPackageVersion(): Result<string> {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(PACKAGE_JSON_PATH, 'utf8');
+  } catch (cause) {
+    return err(`cannot read package.json at ${PACKAGE_JSON_PATH}: ${errorMessage(cause)}`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (cause) {
+    return err(`invalid package.json at ${PACKAGE_JSON_PATH}: ${errorMessage(cause)}`);
+  }
+  if (!isRecord(parsed) || typeof parsed.version !== 'string' || parsed.version.trim() === '') {
+    return err(`invalid package.json at ${PACKAGE_JSON_PATH}: missing version`);
+  }
+  return ok(parsed.version.trim());
+}
+
 export function parseArgs(argv: readonly string[]): ParsedArgs {
   let cwd: string | undefined;
   let configPath: string | undefined;
@@ -93,6 +132,9 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     const arg = argv[index];
     if (arg === '-h' || arg === '--help') {
       return { kind: 'help' };
+    }
+    if (arg === '-v' || arg === '--version') {
+      return { kind: 'version' };
     }
     if (arg === '--allow-wide') {
       allowWide = true;
@@ -180,6 +222,15 @@ export async function main(
   const args = parseArgs(argv);
   if (args.kind === 'help') {
     io.stdout.write(HELP);
+    return EXIT_GREEN;
+  }
+  if (args.kind === 'version') {
+    const version = readPackageVersion();
+    if (!version.ok) {
+      io.stderr.write(`GATE ERROR: ${version.error}\n`);
+      return EXIT_GATE_ERROR;
+    }
+    io.stdout.write(`${version.value}\n`);
     return EXIT_GREEN;
   }
   if (args.kind === 'error') {

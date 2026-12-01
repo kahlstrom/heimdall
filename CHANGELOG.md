@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `-v` / `--version` CLI flag to print Heimdall's own version (read from
+  Heimdall's `package.json` relative to the compiled module, never the current
+  working directory) as `<version>\n` to stdout and exit `0` without loading
+  config, touching git, reserving ports, or running the gate. A missing or
+  unreadable `package.json` is a `GATE ERROR` (exit `2`).
 - Export `HEIMDALL_BASE_REF` (the resolved comparison base spec, matching the
   `base:` line) and `HEIMDALL_MERGE_BASE` (the full computed merge-base sha) to
   every command Heimdall runs (`setup`, built-in steps, merge-base baseline runs

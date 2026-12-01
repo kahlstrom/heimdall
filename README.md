@@ -520,7 +520,7 @@ instead of a surprise RED.
 ## CLI flags
 
 ```text
-heimdall [--config <path>] [--cwd <path>] [--base <ref>] [--allow-wide] [--node-heap <mb>]
+heimdall [--config <path>] [--cwd <path>] [--base <ref>] [--allow-wide] [--node-heap <mb>] [-v | --version] [-h | --help]
 ```
 
 | Flag | Meaning |
@@ -530,6 +530,7 @@ heimdall [--config <path>] [--cwd <path>] [--base <ref>] [--allow-wide] [--node-
 | `--base <ref>` | Comparison base. Overrides config `baseRef`. A ref that does not resolve is a GATE ERROR. |
 | `--allow-wide` | Continue when the diff exceeds `maxChangedFiles` (same as `HEIMDALL_ALLOW_WIDE=1`). |
 | `--node-heap <mb>` | Append `--max-old-space-size=<mb>` to `NODE_OPTIONS` for setup, steps, teardown, and merge-base reruns (positive integer; off by default; overrides `HEIMDALL_NODE_HEAP_MB`; leaves an existing `NODE_OPTIONS` `--max-old-space-size` unchanged with a warning). |
+| `-v`, `--version` | Print Heimdall's version and exit 0. |
 | `-h`, `--help` | Print help and exit 0. |
 
 Unknown flags are a GATE ERROR.
