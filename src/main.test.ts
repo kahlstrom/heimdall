@@ -12,7 +12,6 @@ import { commitAll, git, withTempRepo, writeRepoFile } from '../test/helpers/tem
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OWN_PACKAGE_JSON = path.join(REPO_ROOT, 'package.json');
 const README_PATH = path.join(REPO_ROOT, 'README.md');
-const CHANGELOG_PATH = path.join(REPO_ROOT, 'CHANGELOG.md');
 const TSC_BIN = path.join(REPO_ROOT, 'node_modules', 'typescript', 'bin', 'tsc');
 
 function readOwnPackageVersion(): string {
@@ -44,13 +43,18 @@ function compileDistInto(distDir: string): void {
   }
 }
 
-function findNewestChangelogAddedSection(changelog: string): string {
+function readChangelog(repoRoot: string): string {
+  return fs.readFileSync(path.join(repoRoot, 'CHANGELOG.md'), 'utf8');
+}
+
+function extractChangelogAddedSections(changelog: string): string[] {
   const normalized = changelog.replace(/\r\n/g, '\n');
-  const headers = [...normalized.matchAll(/^## \[[^\]]+\].*$/gm)];
+  const headers = [...normalized.matchAll(/^## .+$/gm)];
+  const addedSections: string[] = [];
 
   for (let i = 0; i < headers.length; i += 1) {
     const header = headers[i];
-    if (header?.index === undefined) {
+    if (header?.index === undefined || !/^## \[[^\]]+\]/.test(header[0])) {
       continue;
     }
     const bodyStart = header.index + header[0].length;
@@ -58,24 +62,35 @@ function findNewestChangelogAddedSection(changelog: string): string {
     const bodyEnd = nextHeader?.index ?? normalized.length;
     const body = normalized.slice(bodyStart, bodyEnd);
 
-    const hasEntries = body.split('\n').some((line) => {
-      const trimmed = line.trim();
-      return trimmed.length > 0 && !trimmed.startsWith('### ');
-    });
-    if (!hasEntries) {
-      continue;
+    for (const addedHeader of body.matchAll(/^### Added[ \t]*$/gm)) {
+      if (addedHeader.index === undefined) {
+        continue;
+      }
+      const afterAdded = body.slice(addedHeader.index + addedHeader[0].length);
+      const nextSubheading = /^### /m.exec(afterAdded);
+      const addedBody =
+        nextSubheading === null ? afterAdded : afterAdded.slice(0, nextSubheading.index);
+      if (addedBody.trim().length > 0) {
+        addedSections.push(addedBody);
+      }
     }
-
-    const addedHeader = /^### Added[ \t]*$/m.exec(body);
-    if (addedHeader === null) {
-      return '';
-    }
-    const afterAdded = body.slice(addedHeader.index + addedHeader[0].length);
-    const nextSubheading = /^### /m.exec(afterAdded);
-    return nextSubheading === null ? afterAdded : afterAdded.slice(0, nextSubheading.index);
   }
 
-  return '';
+  return addedSections;
+}
+
+function sectionMentionsTerm(section: string, term: string): boolean {
+  const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?<![A-Za-z0-9_-])${escaped}(?![A-Za-z0-9_-])`).test(section);
+}
+
+function changelogAddedListsMention(
+  changelog: string,
+  ...terms: readonly [string, ...string[]]
+): boolean {
+  return extractChangelogAddedSections(changelog).some((section) =>
+    terms.every((term) => sectionMentionsTerm(section, term)),
+  );
 }
 
 describe('parseArgs', () => {
@@ -446,18 +461,30 @@ describe('--version and -v', () => {
     expect(cliFlagsSection).toMatch(/\|\s*`-v`,\s*`--version`\s*\|/);
     expect(cliFlagsSection).toContain('Unknown flags are a GATE ERROR.');
 
-    const changelog = fs.readFileSync(CHANGELOG_PATH, 'utf8');
-    const addedSection = findNewestChangelogAddedSection(changelog);
-    expect(addedSection).toContain('-v');
-    expect(addedSection).toContain('--version');
+    const changelog = readChangelog(REPO_ROOT);
+    expect(changelogAddedListsMention(changelog, '-v', '--version')).toBe(true);
   });
 
-  it('GUARD: finds the newest non-empty CHANGELOG Added section whether in [Unreleased] or a released version', () => {
+  it('CONTRACT: CHANGELOG read path fails when CHANGELOG.md is missing or empty', () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'heimdall-changelog-read-'));
+    expect(() => changelogAddedListsMention(readChangelog(tempRoot), '-v', '--version')).toThrow(
+      /ENOENT/,
+    );
+
+    fs.writeFileSync(path.join(tempRoot, 'CHANGELOG.md'), '');
+    expect(changelogAddedListsMention(readChangelog(tempRoot), '-v', '--version')).toBe(false);
+  });
+
+  it('GUARD: matches -v and --version under an Added list in any CHANGELOG section', () => {
     const releaseEntry = '- `-v` / `--version` CLI flag.\n';
     const otherEntry = '- Export `HEIMDALL_BASE_REF`.\n';
     const olderRelease = '## [0.6.0] - 2026-11-30\n\n### Added\n\n- Older feature.\n';
 
-    // Empty [Unreleased] above a released section finds the newest release's Added list.
+    // Entry still in [Unreleased].
+    const inUnreleased = `# Changelog\n\n## [Unreleased]\n\n### Added\n\n${releaseEntry}${otherEntry}\n${olderRelease}`;
+    expect(changelogAddedListsMention(inUnreleased, '-v', '--version')).toBe(true);
+
+    // Release-shaped: empty [Unreleased], entry in [0.7.0].
     const released = [
       '# Changelog',
       '',
@@ -474,33 +501,70 @@ describe('--version and -v', () => {
       '',
       olderRelease,
     ].join('\n');
-    const releasedAdded = findNewestChangelogAddedSection(released);
-    expect(releasedAdded).toContain('-v');
-    expect(releasedAdded).toContain('--version');
-    expect(releasedAdded).not.toContain('Unrelated change.');
-    expect(releasedAdded).not.toContain('Older feature.');
+    expect(changelogAddedListsMention(released, '-v', '--version')).toBe(true);
 
-    // [Unreleased] with only empty subheadings is treated as absent of entries.
+    // Future-shaped: [Unreleased] has an unrelated Added entry while [0.7.0] has -v / --version.
+    const futureUnreleasedAdded = `# Changelog\n\n## [Unreleased]\n\n### Added\n\n- Future feature.\n\n## [0.7.0] - 2026-12-01\n\n### Added\n\n${releaseEntry}${otherEntry}\n${olderRelease}`;
+    expect(changelogAddedListsMention(futureUnreleasedAdded, '-v', '--version')).toBe(true);
+
+    // Future-shaped after a newer release ships: [0.8.0] has unrelated Added, [0.7.0] has -v / --version.
+    const afterNextRelease = `# Changelog\n\n## [Unreleased]\n\n## [0.8.0] - 2026-12-15\n\n### Added\n\n- Later release feature.\n\n## [0.7.0] - 2026-12-01\n\n### Added\n\n${releaseEntry}`;
+    expect(changelogAddedListsMention(afterNextRelease, '-v', '--version')).toBe(true);
+
+    // [Unreleased] with only an empty Added subheading still matches [0.7.0].
     const emptySubheading = `# Changelog\n\n## [Unreleased]\n\n### Added\n\n## [0.7.0] - 2026-12-01\n\n### Added\n\n${releaseEntry}`;
-    const emptySubheadingAdded = findNewestChangelogAddedSection(emptySubheading);
-    expect(emptySubheadingAdded).toContain('-v');
-    expect(emptySubheadingAdded).toContain('--version');
+    expect(changelogAddedListsMention(emptySubheading, '-v', '--version')).toBe(true);
 
-    // Absent [Unreleased] starts directly at the newest release section.
+    // Absent [Unreleased] starts directly at a released section.
     const noUnreleased = `# Changelog\n\n## [0.7.0] - 2026-12-01\n\n### Added\n\n${releaseEntry}`;
-    const noUnreleasedAdded = findNewestChangelogAddedSection(noUnreleased);
-    expect(noUnreleasedAdded).toContain('-v');
-    expect(noUnreleasedAdded).toContain('--version');
+    expect(changelogAddedListsMention(noUnreleased, '-v', '--version')).toBe(true);
 
-    // Removing the entry from the newest section makes the check fail.
-    const withoutFlag = released.replace(releaseEntry, '');
-    const withoutFlagAdded = findNewestChangelogAddedSection(withoutFlag);
-    expect(withoutFlagAdded).not.toContain('-v');
-    expect(withoutFlagAdded).not.toContain('--version');
-
-    // A non-empty newest section without Added does not fall through to an older release.
+    // Newer section with only Changed still matches an older section's Added list.
     const newerChangedOnly = `# Changelog\n\n## [Unreleased]\n\n### Changed\n\n- Newer change.\n\n## [0.7.0] - 2026-12-01\n\n### Added\n\n${releaseEntry}`;
-    expect(findNewestChangelogAddedSection(newerChangedOnly)).toBe('');
+    expect(changelogAddedListsMention(newerChangedOnly, '-v', '--version')).toBe(true);
+  });
+
+  it('GUARD: rejects CHANGELOG strings when -v and --version are absent from every Added list', () => {
+    // Entry absent from every section.
+    const absentEverywhere = [
+      '# Changelog',
+      '',
+      '## [Unreleased]',
+      '',
+      '### Added',
+      '',
+      '- Unrelated future feature.',
+      '',
+      '## [0.7.0] - 2026-12-01',
+      '',
+      '### Added',
+      '',
+      '- Export `HEIMDALL_BASE_REF`.',
+    ].join('\n');
+    expect(changelogAddedListsMention(absentEverywhere, '-v', '--version')).toBe(false);
+
+    // Mentioned only under Changed, not under Added.
+    const onlyUnderChanged =
+      '# Changelog\n\n## [0.7.0] - 2026-12-01\n\n### Changed\n\n- `-v` / `--version` CLI flag.\n';
+    expect(changelogAddedListsMention(onlyUnderChanged, '-v', '--version')).toBe(false);
+
+    // Missing one of the two flags in an Added list.
+    const missingLongFlag =
+      '# Changelog\n\n## [0.7.0] - 2026-12-01\n\n### Added\n\n- `-v` CLI flag.\n';
+    expect(changelogAddedListsMention(missingLongFlag, '-v', '--version')).toBe(false);
+
+    // Flags split across different sections' Added lists rather than one Added list.
+    const splitAcrossSections =
+      '# Changelog\n\n## [Unreleased]\n\n### Added\n\n- `--version` flag.\n\n## [0.7.0] - 2026-12-01\n\n### Added\n\n- `-v` flag.\n';
+    expect(changelogAddedListsMention(splitAcrossSections, '-v', '--version')).toBe(false);
+
+    // No Added lists at all.
+    const noAddedLists =
+      '# Changelog\n\n## [Unreleased]\n\n### Changed\n\n- Change.\n\n## [0.7.0] - 2026-12-01\n\n### Fixed\n\n- Fix.\n';
+    expect(changelogAddedListsMention(noAddedLists, '-v', '--version')).toBe(false);
+
+    // Empty string.
+    expect(changelogAddedListsMention('', '-v', '--version')).toBe(false);
   });
 
   it('GUARD: keeps existing flag behavior and unknown flags as GATE ERROR intact', async () => {
