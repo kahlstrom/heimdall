@@ -215,9 +215,81 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1000): Promise<void
   }
 }
 
+async function withStubbedPlatform(platform: NodeJS.Platform, fn: () => Promise<void>): Promise<void> {
+  const original = Object.getOwnPropertyDescriptor(process, 'platform');
+  if (original === undefined) {
+    throw new Error('process.platform descriptor missing');
+  }
+  Object.defineProperty(process, 'platform', {
+    value: platform,
+    writable: false,
+    enumerable: true,
+    configurable: true,
+  });
+  try {
+    await fn();
+  } finally {
+    Object.defineProperty(process, 'platform', original);
+  }
+}
+
+async function runStartOnPlatform(
+  platform: NodeJS.Platform,
+  cwd: string,
+): Promise<{
+  readonly runtime: FakeRuntime;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly loadMainCalls: number;
+}> {
+  let loadMainCalls = 0;
+  const { runtime, stdoutText, stderrText } = createSplitRuntime();
+  await withStubbedPlatform(platform, async () => {
+    await startGateCli({
+      proc: runtime,
+      argv: [],
+      cwd,
+      loadMain: async () => {
+        loadMainCalls += 1;
+        return { main: async () => EXIT_GREEN };
+      },
+    });
+  });
+  return {
+    runtime,
+    stdout: stdoutText(),
+    stderr: stderrText(),
+    loadMainCalls,
+  };
+}
+
 installIsolatedTmpDir();
 
 describe('startGateCli', () => {
+  it('GUARD: fails fast on win32 with GATE ERROR exit 2 before loading main, config, or git', async () => {
+    const ran = await runStartOnPlatform('win32', '/nonexistent-windows-cwd');
+    expect(ran.runtime.exitCode).toBe(EXIT_GATE_ERROR);
+    expect(ran.stdout).toBe('');
+    expect(ran.stderr).toBe(
+      'GATE ERROR: Heimdall supports macOS and Linux only; Windows users should run it in WSL2\n',
+    );
+    expect(ran.stderr).not.toMatch(/result:\s+RED/);
+    expect(ran.loadMainCalls).toBe(0);
+    expect(ran.runtime.listenerCount('SIGINT')).toBe(0);
+    expect(ran.runtime.listenerCount('SIGTERM')).toBe(0);
+    expect(ran.runtime.listenerCount('SIGHUP')).toBe(0);
+  });
+
+  it('CONTRACT: allows linux (including WSL2) and darwin to reach main normally', async () => {
+    for (const platform of ['linux', 'darwin'] as const) {
+      const ran = await runStartOnPlatform(platform, '/tmp');
+      expect(ran.loadMainCalls).toBe(1);
+      expect(ran.runtime.exitCode).toBe(EXIT_GREEN);
+      expect(ran.stdout).toBe('');
+      expect(ran.stderr).toBe('');
+    }
+  });
+
   it('treats a missing main module as GATE ERROR exit 2', async () => {
     const runtime = new FakeRuntime();
     await startGateCli({

@@ -242,10 +242,9 @@ export const runCommand: RunCommandFn = (command, cwd, env, options) => {
     const cap = { bytes: 0, exceeded: false };
     let child: ChildProcess;
     try {
-      child = spawn(command, {
+      child = spawn('/bin/sh', ['-c', command], {
         cwd,
         env,
-        shell: true,
         detached: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
@@ -549,7 +548,7 @@ export function commandFailureStep(
 
 export function commandFailureReason(command: string, result: CommandResult): string | undefined {
   if (result.spawnError) {
-    // With shell:true, spawn ENOENT is a missing cwd or /bin/sh, not a missing tool.
+    // Spawning /bin/sh directly means ENOENT is a missing cwd or /bin/sh, not a missing tool.
     if (/ENOENT/i.test(result.spawnError)) {
       return `failed to start ${JSON.stringify(command)}: ${result.spawnError} (missing cwd or shell)`;
     }

@@ -436,6 +436,39 @@ describe('runCommand', () => {
     expect(result.spawnError).toBeUndefined();
   });
 
+  it('CONTRACT: runs pipes, env prefixes, and $VAR expansion via explicit /bin/sh -c', async () => {
+    const piped = await runCommand("printf 'hello world' | tr 'a-z' 'A-Z'", process.cwd(), process.env);
+    expect(piped.exitCode).toBe(0);
+    expect(piped.stdout).toBe('HELLO WORLD');
+    expect(piped.spawnError).toBeUndefined();
+
+    const prefixed = await runCommand(
+      `A=1 B=two ${process.execPath} -e "process.stdout.write(process.env.A + ':' + process.env.B)"`,
+      process.cwd(),
+      process.env,
+    );
+    expect(prefixed.exitCode).toBe(0);
+    expect(prefixed.stdout).toBe('1:two');
+    expect(prefixed.spawnError).toBeUndefined();
+
+    const expanded = await runCommand('printf "%s:%s" "$0" "$HEIMDALL_SHELL_VAR"', process.cwd(), {
+      ...process.env,
+      SHELL: '/nonexistent/shell',
+      HEIMDALL_SHELL_VAR: 'expanded-value',
+    });
+    expect(expanded.exitCode).toBe(0);
+    expect(expanded.stdout).toBe('/bin/sh:expanded-value');
+    expect(expanded.spawnError).toBeUndefined();
+  });
+
+  it('GUARD: maps missing cwd ENOENT from /bin/sh spawn to missing cwd or shell', async () => {
+    const missingCwd = path.join(os.tmpdir(), `heimdall-missing-cwd-${process.pid}-${Date.now()}`);
+    const result = await runCommand('echo ok', missingCwd, process.env);
+    expect(result.exitCode).toBeNull();
+    expect(result.spawnError).toMatch(/ENOENT/);
+    expect(commandFailureReason('echo ok', result)).toMatch(/missing cwd or shell/);
+  });
+
   it('strips ANSI and OSC escape sequences from captured stdout and stderr even with FORCE_COLOR set', async () => {
     const command = nodeCommand(
       "const e = String.fromCharCode(27); const bel = String.fromCharCode(7); process.stdout.write(e + '[31m' + e + '[1mFAIL' + e + '[22m' + e + '[39m ' + e + ']8;;https://example.com' + bel + 'src/a.ts' + e + ']8;;' + bel); process.stderr.write(e + '[33mwarn' + e + '[0m: bad config');",

@@ -166,9 +166,18 @@ function installCrashGuards(proc: CliRuntime): void {
   });
 }
 
+const UNSUPPORTED_PLATFORM_MESSAGE =
+  'Heimdall supports macOS and Linux only; Windows users should run it in WSL2';
+
 export async function startGateCli(options: StartGateCliOptions = {}): Promise<void> {
   const proc = options.proc ?? process;
   setBlockingStdio(proc);
+  if (process.platform === 'win32') {
+    writeGateError(proc.stderr, UNSUPPORTED_PLATFORM_MESSAGE);
+    proc.exitCode = EXIT_GATE_ERROR;
+    await flushStdio(proc);
+    return;
+  }
   installCrashGuards(proc);
   const abort = new AbortController();
   const stopState: StopState = { forced: false };

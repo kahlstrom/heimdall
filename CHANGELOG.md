@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Fail fast at CLI startup (`src/cli-start.ts`) with a `GATE ERROR` (exit `2`)
+  on native Windows (`process.platform === 'win32'`), stating that Heimdall
+  supports macOS and Linux only and directing Windows users to WSL2 (which
+  reports `linux` and runs unaffected).
+- Run every configured shell command (`setup`, steps, `steps.custom`, and
+  `teardown`) via explicit `spawn('/bin/sh', ['-c', command])` in
+  `src/command.ts` instead of `spawn(command, { shell: true })`, preserving
+  `detached: true`, process-group termination, timeouts, and `ENOENT` handling.
+- Document supported platforms (macOS, Linux, Windows via WSL2) and `/bin/sh -c`
+  command execution in `README.md`.
+
 ## [0.6.0] - 2026-11-30
 
 ### Added

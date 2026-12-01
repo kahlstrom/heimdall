@@ -87,6 +87,15 @@ project repos do not need those dependencies:
 
 `line-checks` is built in and needs no extra binary.
 
+## Platforms
+
+Heimdall supports **macOS** and **Linux**. Native Windows is not supported;
+on Windows, run Heimdall inside **WSL2** (which reports `linux`). Running on
+native Windows fails fast at startup with a `GATE ERROR` (exit 2).
+
+Every configured command (`setup`, steps, `steps.custom`, and `teardown`) runs
+via `/bin/sh -c`.
+
 ## Install
 
 Heimdall installs once, globally, as a standalone `heimdall` command on your
