@@ -44,6 +44,40 @@ function compileDistInto(distDir: string): void {
   }
 }
 
+function findNewestChangelogAddedSection(changelog: string): string {
+  const normalized = changelog.replace(/\r\n/g, '\n');
+  const headers = [...normalized.matchAll(/^## \[[^\]]+\].*$/gm)];
+
+  for (let i = 0; i < headers.length; i += 1) {
+    const header = headers[i];
+    if (header?.index === undefined) {
+      continue;
+    }
+    const bodyStart = header.index + header[0].length;
+    const nextHeader = headers[i + 1];
+    const bodyEnd = nextHeader?.index ?? normalized.length;
+    const body = normalized.slice(bodyStart, bodyEnd);
+
+    const hasEntries = body.split('\n').some((line) => {
+      const trimmed = line.trim();
+      return trimmed.length > 0 && !trimmed.startsWith('### ');
+    });
+    if (!hasEntries) {
+      continue;
+    }
+
+    const addedHeader = /^### Added[ \t]*$/m.exec(body);
+    if (addedHeader === null) {
+      return '';
+    }
+    const afterAdded = body.slice(addedHeader.index + addedHeader[0].length);
+    const nextSubheading = /^### /m.exec(afterAdded);
+    return nextSubheading === null ? afterAdded : afterAdded.slice(0, nextSubheading.index);
+  }
+
+  return '';
+}
+
 describe('parseArgs', () => {
   it('returns run with no args', () => {
     expect(parseArgs([])).toEqual({ kind: 'run' });
@@ -398,7 +432,7 @@ describe('--version and -v', () => {
     expect(missingRan.stderr).toMatch(/^GATE ERROR:.*package\.json/);
   });
 
-  it('CONTRACT: documents -v and --version in HELP, README CLI flags (usage line and flag table), and CHANGELOG [Unreleased]', () => {
+  it('CONTRACT: documents -v and --version in HELP, README CLI flags (usage line and flag table), and CHANGELOG', () => {
     const helpUsageLine = HELP.split('\n')[0] ?? '';
     expect(helpUsageLine).toContain('-v');
     expect(helpUsageLine).toContain('--version');
@@ -413,10 +447,60 @@ describe('--version and -v', () => {
     expect(cliFlagsSection).toContain('Unknown flags are a GATE ERROR.');
 
     const changelog = fs.readFileSync(CHANGELOG_PATH, 'utf8');
-    const unreleased = changelog.split('## [Unreleased]')[1]?.split('\n## [')[0] ?? '';
-    const addedSection = unreleased.split('### Added')[1]?.split('\n### ')[0] ?? '';
+    const addedSection = findNewestChangelogAddedSection(changelog);
     expect(addedSection).toContain('-v');
     expect(addedSection).toContain('--version');
+  });
+
+  it('GUARD: finds the newest non-empty CHANGELOG Added section whether in [Unreleased] or a released version', () => {
+    const releaseEntry = '- `-v` / `--version` CLI flag.\n';
+    const otherEntry = '- Export `HEIMDALL_BASE_REF`.\n';
+    const olderRelease = '## [0.6.0] - 2026-11-30\n\n### Added\n\n- Older feature.\n';
+
+    // Empty [Unreleased] above a released section finds the newest release's Added list.
+    const released = [
+      '# Changelog',
+      '',
+      '## [Unreleased]',
+      '',
+      '## [0.7.0] - 2026-12-01',
+      '',
+      '### Added',
+      '',
+      releaseEntry + otherEntry,
+      '### Changed',
+      '',
+      '- Unrelated change.',
+      '',
+      olderRelease,
+    ].join('\n');
+    const releasedAdded = findNewestChangelogAddedSection(released);
+    expect(releasedAdded).toContain('-v');
+    expect(releasedAdded).toContain('--version');
+    expect(releasedAdded).not.toContain('Unrelated change.');
+    expect(releasedAdded).not.toContain('Older feature.');
+
+    // [Unreleased] with only empty subheadings is treated as absent of entries.
+    const emptySubheading = `# Changelog\n\n## [Unreleased]\n\n### Added\n\n## [0.7.0] - 2026-12-01\n\n### Added\n\n${releaseEntry}`;
+    const emptySubheadingAdded = findNewestChangelogAddedSection(emptySubheading);
+    expect(emptySubheadingAdded).toContain('-v');
+    expect(emptySubheadingAdded).toContain('--version');
+
+    // Absent [Unreleased] starts directly at the newest release section.
+    const noUnreleased = `# Changelog\n\n## [0.7.0] - 2026-12-01\n\n### Added\n\n${releaseEntry}`;
+    const noUnreleasedAdded = findNewestChangelogAddedSection(noUnreleased);
+    expect(noUnreleasedAdded).toContain('-v');
+    expect(noUnreleasedAdded).toContain('--version');
+
+    // Removing the entry from the newest section makes the check fail.
+    const withoutFlag = released.replace(releaseEntry, '');
+    const withoutFlagAdded = findNewestChangelogAddedSection(withoutFlag);
+    expect(withoutFlagAdded).not.toContain('-v');
+    expect(withoutFlagAdded).not.toContain('--version');
+
+    // A non-empty newest section without Added does not fall through to an older release.
+    const newerChangedOnly = `# Changelog\n\n## [Unreleased]\n\n### Changed\n\n- Newer change.\n\n## [0.7.0] - 2026-12-01\n\n### Added\n\n${releaseEntry}`;
+    expect(findNewestChangelogAddedSection(newerChangedOnly)).toBe('');
   });
 
   it('GUARD: keeps existing flag behavior and unknown flags as GATE ERROR intact', async () => {
